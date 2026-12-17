@@ -622,14 +622,18 @@ The Activity panel (`H`, or the button in the header) answers "when did this wor
 
 * **commits per weekday and hour** — a 7 × 24 density grid in UTC, with a hover readout per cell and the busiest
   slot in the header;
+* **commit density and size per hour and day** — a 24 × 30 heatmap of the last 30 days in UTC, with hours vertically
+  and days horizontally (the newest day is the rightmost column). The cell shade shows the commit count (density)
+  and the bright inner square scales with the commit size (lines added plus deleted); hovering a cell reads out
+  the date, hour, commits, total lines and the `+`/`−` split;
 * **contributions over the last 53 weeks** — a GitHub-style calendar of per-day commit counts, five shade steps
   and month labels. The rightmost column is always the week of the *current* commit date, so the calendar slides
   as playback advances (and days that have not happened yet stay empty).
 
-Both charts follow the **playback position**: they count only the commits that have already happened at the
+All charts follow the **playback position**: they count only the commits that have already happened at the
 current commit date, so scrubbing backwards removes the future instead of showing the whole history at once, and
 the calendar's rightmost column always sits on the current week. They also aggregate the filtered timeline, so
-hiding authors, ignoring folders or narrowing the date range changes what they count. Both are drawn on canvas at
+hiding authors, ignoring folders or narrowing the date range changes what they count. All are drawn on canvas at
 device pixel ratio with a hover readout per cell, and the exported video draws the same charts from the same code,
 growing frame by frame as the animation plays.
 
@@ -697,7 +701,7 @@ Export uses `MediaRecorder` with `HTMLCanvasElement.captureStream()` — everyth
 
 ## Testing
 
-`npm test` runs 387 tests with mocked provider payloads — no network access:
+`npm test` runs 500 tests with mocked provider payloads — no network access:
 
 * URL parsing (bare input, SCP syntax, `.git`, UI routes, nested GitLab groups, Enterprise hosts);
 * GitHub provider: pagination, cache reuse, rename/delete/copy mapping, 300-file truncation,
@@ -712,6 +716,9 @@ Export uses `MediaRecorder` with `HTMLCanvasElement.captureStream()` — everyth
 * activity: avatar motion is continuous and bounded by the speed limit, tethers are created per
   changed file, refreshed, expired and capped, beams fade, follow both endpoints, scale with zoom
   and respect their capacity;
+* activity heatmaps: UTC weekday × hour and hour × day buckets, commit density and line-churn size,
+  the sliding 30-day and 53-week windows, playback-position pruning, and the incremental cursor used
+  by the export;
 * branch lines: endpoints stay outside both spheres, a branch between touching spheres is dropped,
   the material stays opaque so the node pass occludes it, and the dimming is baked into the vertex
   colours;
@@ -744,7 +751,8 @@ Export uses `MediaRecorder` with `HTMLCanvasElement.captureStream()` — everyth
   activity tint, setting clamps (opacity included), and its render order after the spheres and before every
   later transparent layer;
 * the exported overlay: the panel layout at 720p, 1080p and portrait (no overlaps), the overview
-  heading, legend and map drawing inside the panel, and `overview: false` skipping it;
+  heading, legend and map drawing inside the panel, the hour/day density and size heatmap, and
+  `overview: false` / `density: false` skipping those panels;
 * VR and spheres: WebXR support detection and error paths, session enter/exit and the end-event
   restore (against fakes, since there is no headset in CI), and the sphere-only node field (lit
   sphere geometry for files and folders, world-scaled transforms, colours, hidden nodes, capacity);

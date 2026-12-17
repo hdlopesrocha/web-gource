@@ -5,8 +5,8 @@
  * so the export draws the same panel content into the frame with the shared
  * canvas routines from `render/overlays.ts`: the timeline histogram along the
  * bottom, the overview (minimap) in the bottom-right corner, and the activity
- * charts — commits per weekday and hour, plus the sliding contribution calendar
- * — in the right column.
+ * charts — commits per weekday and hour, commit density and size per hour and
+ * day, plus the sliding contribution calendar — in the right column.
  *
  * All geometry is derived from the frame size, so 720p, 1080p and portrait
  * exports all lay out sensibly, and nothing here touches the DOM.
@@ -21,6 +21,7 @@ import { MINIMAP_DOT_COLORS, MinimapDrawer } from '../../render/minimap'
 import {
   drawActivityBars,
   drawContributionCalendar,
+  drawHourDayHeatmap,
   drawPanel,
   drawWeekdayHour,
   SHADES,
@@ -69,6 +70,8 @@ export interface OverlayOptions {
   timeline?: boolean
   /** Draw the weekday × hour heatmap. */
   heatmap?: boolean
+  /** Draw the hour × day commit density and size heatmap. */
+  density?: boolean
   /** Draw the contribution calendar. */
   contributions?: boolean
   /** Repository label shown in the overview heading, like the on-screen panel. */
@@ -102,7 +105,7 @@ export interface OverlayLayout {
   columnWidth: number
   timeline: OverlayRect
   info: OverlayRect
-  /** The right-hand activity column (heatmap + contribution calendar). */
+  /** The right-hand activity column (heatmaps + contribution calendar). */
   charts: OverlayRect
   overview: OverviewLayout
 }
@@ -122,10 +125,12 @@ export function overlayLayout(width: number, height: number, options: OverlayOpt
   const timelineY = height - timelineHeight - padding
 
   // The activity column grows downwards from the top-right; its bottom edge
-  // bounds how high the overview may reach.
+  // bounds how high the overview may reach. The chart heights are kept compact
+  // so all three panels still leave the overview its square map.
   let cursorY = padding
-  if (options.heatmap !== false) cursorY += Math.round(columnWidth * 0.46) + unit * 3 + padding
-  if (options.contributions !== false) cursorY += Math.round(columnWidth * 0.42) + unit * 5.2
+  if (options.heatmap !== false) cursorY += Math.round(columnWidth * 0.29) + unit * 3 + padding
+  if (options.density !== false) cursorY += Math.round(columnWidth * 0.46) + unit * 3 + padding
+  if (options.contributions !== false) cursorY += Math.round(columnWidth * 0.26) + unit * 5.2
   const chartsBottom = cursorY
 
   const infoHeight = Math.round(Math.min(height * 0.46, unit * 17))
@@ -250,6 +255,7 @@ export class ExportOverlay {
     // Only what has happened by this frame: the charts grow as the video plays.
     this.activity.advanceTo(frame.date)
     const grid = this.activity.grid
+    const hourDay = this.activity.hourDayGrid()
     const daily = this.activity.daily
 
     ctx.save()
@@ -342,7 +348,7 @@ export class ExportOverlay {
     let cursorY = padding
 
     if (this.options.heatmap !== false) {
-      const chartHeight = Math.round(columnWidth * 0.46)
+      const chartHeight = Math.round(columnWidth * 0.29)
       const panelHeight = chartHeight + unit * 3
       drawPanel(ctx, columnX, cursorY, columnWidth, panelHeight, { radius: Math.round(unit * 0.6) })
       ctx.font = titleFont
@@ -361,8 +367,28 @@ export class ExportOverlay {
       cursorY += panelHeight + padding
     }
 
+    if (this.options.density !== false) {
+      const chartHeight = Math.round(columnWidth * 0.46)
+      const panelHeight = chartHeight + unit * 3
+      drawPanel(ctx, columnX, cursorY, columnWidth, panelHeight, { radius: Math.round(unit * 0.6) })
+      ctx.font = titleFont
+      ctx.textAlign = 'left'
+      ctx.fillStyle = TEXT_STRONG
+      ctx.fillText('Density & size · hour × day', columnX + unit * 0.8, cursorY + unit * 1.2)
+      ctx.save()
+      ctx.translate(columnX + unit * 0.8, cursorY + unit * 1.8)
+      drawHourDayHeatmap(ctx, {
+        width: columnWidth - unit * 1.6,
+        height: chartHeight,
+        grid: hourDay,
+        font: smallFont,
+      })
+      ctx.restore()
+      cursorY += panelHeight + padding
+    }
+
     if (this.options.contributions !== false) {
-      const chartHeight = Math.round(columnWidth * 0.42)
+      const chartHeight = Math.round(columnWidth * 0.26)
       const panelHeight = chartHeight + unit * 5.2
       const calendar = contributionCalendar(daily, frame.date)
       drawPanel(ctx, columnX, cursorY, columnWidth, panelHeight, { radius: Math.round(unit * 0.6) })

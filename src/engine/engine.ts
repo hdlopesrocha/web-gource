@@ -961,6 +961,7 @@ export class Engine {
     const date = this.computeDate()
     this.xrActivityCursor.advanceTo(date)
     const grid = this.xrActivityCursor.grid
+    const hourDay = this.xrActivityCursor.hourDayGrid()
     const calendar = contributionCalendar(this.xrActivityCursor.daily, date)
     const busiest = grid.busiest
     const summary =
@@ -968,7 +969,8 @@ export class Engine {
         ? `${grid.total.toLocaleString()} commits · busiest ${WEEKDAY_LABELS[busiest.weekday]} ${String(busiest.hour).padStart(2, '0')}:00 UTC`
         : 'No commits yet'
     const calendarSummary = `${calendar.total.toLocaleString()} commits · ${formatDate(dayStartMs(calendar.start))} → ${formatDate(dayStartMs(calendar.end))}`
-    return { grid, calendar, summary, calendarSummary }
+    const hourDaySummary = `${hourDay.total.toLocaleString()} commits · ${hourDay.totalSize.toLocaleString()} lines · ${formatDate(dayStartMs(hourDay.start))} → ${formatDate(dayStartMs(hourDay.end))}`
+    return { grid, calendar, hourDay, summary, calendarSummary, hourDaySummary }
   }
 
   private xrInfoModel(): ReturnType<typeof buildInfoPanelModel> {

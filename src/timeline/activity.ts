@@ -1,7 +1,7 @@
 /**
  * Activity aggregations for the heatmap panel.
  *
- * Both charts bucket commits by *UTC* day and hour — the same convention the rest
+ * All charts bucket commits by *UTC* day and hour — the same convention the rest
  * of the app uses for dates — so a given history produces the same charts on
  * every machine. Everything here is a pure function of the commit list, which is
  * what makes the panel cheap to redraw while playback slides the calendar.
@@ -16,6 +16,10 @@ export const WEEKDAY_SHORT = ['S', 'M', 'T', 'W', 'T', 'F', 'S']
 export const MONTH_LABELS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
 /** Columns in the contribution calendar: 53 weeks covers a year plus a day. */
 export const CALENDAR_WEEKS = 53
+/** Days in the hour × day density and size heatmap (the most recent month). */
+export const HOUR_DAY_DAYS = 30
+/** Hours shown vertically in the hour × day heatmap. */
+export const HOUR_DAY_HOURS = 24
 
 /** Days since the Unix epoch (UTC), the key both charts bucket on. */
 export function dayNumber(ms: number): number {
@@ -74,6 +78,178 @@ export function weekdayHourGrid(commits: readonly TimelineCommit[], window: Acti
     }
   }
   return { counts, max, total, busiest }
+}
+
+export interface HourDaySlot {
+  /** UTC day number. */
+  day: number
+  /** Hour 0–23 UTC. */
+  hour: number
+  count: number
+  additions: number
+  deletions: number
+  /** Commit size: additions + deletions (line churn). */
+  size: number
+}
+
+export interface HourDayGrid {
+  /**
+   * `counts[hour][column]`: hours 0–23 run vertically (top to bottom) and the
+   * columns are consecutive UTC days, oldest first and the current day last.
+   */
+  counts: number[][]
+  /** Commit size (additions + deletions) per cell, indexed like `counts`. */
+  sizes: number[][]
+  additions: number[][]
+  deletions: number[][]
+  /** UTC day numbers for the columns, oldest first. */
+  days: number[]
+  /** Largest commit count in a cell (0 when the window is empty). */
+  max: number
+  /** Largest cell size in lines changed (0 when there are no changes). */
+  maxSize: number
+  total: number
+  /** Total lines changed inside the visible window. */
+  totalSize: number
+  totalAdditions: number
+  totalDeletions: number
+  /** Busiest cell by commit count, or null when there are no commits. */
+  busiest: HourDaySlot | null
+  /** Cell with the largest commit size, or null when there are no changes. */
+  largest: HourDaySlot | null
+  /** First and last UTC day numbers of the window. */
+  start: number
+  end: number
+  /** Commits at or before the playback position that fall before the window. */
+  before: number
+  /** Commits at or before the playback position that fall after the window. */
+  after: number
+}
+
+/** Positive finite line count, so malformed commits never poison the totals. */
+function positiveLineCount(value: number): number {
+  return Number.isFinite(value) && value > 0 ? value : 0
+}
+
+function finalizeHourDayGrid(
+  days: number[],
+  counts: number[][],
+  additions: number[][],
+  deletions: number[][],
+  sizes: number[][],
+  before: number,
+  after: number,
+): HourDayGrid {
+  let max = 0
+  let maxSize = 0
+  let total = 0
+  let totalSize = 0
+  let totalAdditions = 0
+  let totalDeletions = 0
+  let busiest: HourDaySlot | null = null
+  let largest: HourDaySlot | null = null
+  const columns = days.length
+  for (let hour = 0; hour < HOUR_DAY_HOURS; hour += 1) {
+    const countRow = counts[hour]
+    const addRow = additions[hour]
+    const delRow = deletions[hour]
+    const sizeRow = sizes[hour]
+    for (let column = 0; column < columns; column += 1) {
+      const count = countRow?.[column] ?? 0
+      const added = addRow?.[column] ?? 0
+      const deleted = delRow?.[column] ?? 0
+      const size = added + deleted
+      if (sizeRow) sizeRow[column] = size
+      total += count
+      totalAdditions += added
+      totalDeletions += deleted
+      totalSize += size
+      const day = days[column] ?? 0
+      if (count > max) {
+        max = count
+        busiest = { day, hour, count, additions: added, deletions: deleted, size }
+      }
+      if (size > maxSize) {
+        maxSize = size
+        largest = { day, hour, count, additions: added, deletions: deleted, size }
+      }
+    }
+  }
+  return {
+    counts,
+    sizes,
+    additions,
+    deletions,
+    days,
+    max,
+    maxSize,
+    total,
+    totalSize,
+    totalAdditions,
+    totalDeletions,
+    busiest,
+    largest,
+    start: days[0] ?? 0,
+    end: days[columns - 1] ?? 0,
+    before,
+    after,
+  }
+}
+
+function emptyHourDayRows(columns: number): number[][] {
+  return Array.from({ length: HOUR_DAY_HOURS }, () => Array.from({ length: columns }, () => 0))
+}
+
+/**
+ * Commit density (count) and size (lines changed) per UTC hour and day.
+ *
+ * The grid shows the most recent `days` days ending with the day of
+ * `currentMs`; the rightmost column is always the current day. Only commits at
+ * or before `currentMs` are counted, so scrubbing backwards removes the future
+ * and playing forwards slides the window.
+ */
+export function hourDayGrid(
+  commits: readonly TimelineCommit[],
+  currentMs: number,
+  days = HOUR_DAY_DAYS,
+): HourDayGrid {
+  const columns = Math.max(1, Math.floor(Number.isFinite(days) ? days : HOUR_DAY_DAYS))
+  const until = Number.isFinite(currentMs) ? currentMs : 0
+  const currentDay = dayNumber(until)
+  const start = currentDay - columns + 1
+  const end = currentDay
+  const dayNumbers = Array.from({ length: columns }, (_, index) => start + index)
+  const counts = emptyHourDayRows(columns)
+  const additions = emptyHourDayRows(columns)
+  const deletions = emptyHourDayRows(columns)
+  const sizes = emptyHourDayRows(columns)
+  let before = 0
+  let after = 0
+
+  for (const commit of commits) {
+    if (!Number.isFinite(commit.timestamp) || commit.timestamp <= 0) continue
+    if (commit.timestamp > until) continue
+    const day = dayNumber(commit.timestamp)
+    if (day < start) {
+      before += 1
+      continue
+    }
+    if (day > end) {
+      after += 1
+      continue
+    }
+    const hour = new Date(commit.timestamp).getUTCHours()
+    const column = day - start
+    const countRow = counts[hour]
+    if (!countRow) continue
+    countRow[column] = (countRow[column] ?? 0) + 1
+    const addRow = additions[hour]
+    const delRow = deletions[hour]
+    if (addRow) addRow[column] = (addRow[column] ?? 0) + positiveLineCount(commit.additions)
+    if (delRow) delRow[column] = (delRow[column] ?? 0) + positiveLineCount(commit.deletions)
+  }
+
+  return finalizeHourDayGrid(dayNumbers, counts, additions, deletions, sizes, before, after)
 }
 
 export interface DailyActivity {
@@ -202,6 +378,7 @@ export class ActivityCursor {
   private until = Number.NEGATIVE_INFINITY
   private gridCounts: number[][] = emptyGrid()
   private dayCounts = new Map<number, number>()
+  private hourDayCells = new Map<number, { count: number; additions: number; deletions: number }>()
   private gridTotal = 0
   private gridMax = 0
   private gridBusiest: WeekdayHourGrid['busiest'] = null
@@ -221,6 +398,7 @@ export class ActivityCursor {
     this.until = Number.NEGATIVE_INFINITY
     this.gridCounts = emptyGrid()
     this.dayCounts = new Map()
+    this.hourDayCells = new Map()
     this.gridTotal = 0
     this.gridMax = 0
     this.gridBusiest = null
@@ -263,6 +441,18 @@ export class ActivityCursor {
       if (dayNext > this.dayMax) this.dayMax = dayNext
       if (this.firstDay === 0 || day < this.firstDay) this.firstDay = day
       if (day > this.lastDay) this.lastDay = day
+
+      const key = day * HOUR_DAY_HOURS + hour
+      const cell = this.hourDayCells.get(key)
+      const additions = positiveLineCount(commit.additions)
+      const deletions = positiveLineCount(commit.deletions)
+      if (cell) {
+        cell.count += 1
+        cell.additions += additions
+        cell.deletions += deletions
+      } else {
+        this.hourDayCells.set(key, { count: 1, additions, deletions })
+      }
     }
     this.until = target
   }
@@ -279,6 +469,44 @@ export class ActivityCursor {
       firstDay: this.firstDay,
       lastDay: this.lastDay,
     }
+  }
+
+  /**
+   * The hour × day density and size grid ending at the cursor's current
+   * playback position. Call {@link advanceTo} first so the buckets match it.
+   */
+  hourDayGrid(days = HOUR_DAY_DAYS): HourDayGrid {
+    const columns = Math.max(1, Math.floor(Number.isFinite(days) ? days : HOUR_DAY_DAYS))
+    const until = Number.isFinite(this.until) ? this.until : 0
+    const currentDay = dayNumber(until)
+    const start = currentDay - columns + 1
+    const dayNumbers = Array.from({ length: columns }, (_, index) => start + index)
+    const counts = emptyHourDayRows(columns)
+    const additions = emptyHourDayRows(columns)
+    const deletions = emptyHourDayRows(columns)
+    const sizes = emptyHourDayRows(columns)
+    for (let hour = 0; hour < HOUR_DAY_HOURS; hour += 1) {
+      const countRow = counts[hour]
+      const addRow = additions[hour]
+      const delRow = deletions[hour]
+      if (!countRow || !addRow || !delRow) continue
+      for (let column = 0; column < columns; column += 1) {
+        const day = dayNumbers[column] ?? 0
+        const cell = this.hourDayCells.get(day * HOUR_DAY_HOURS + hour)
+        if (!cell) continue
+        countRow[column] = cell.count
+        addRow[column] = cell.additions
+        delRow[column] = cell.deletions
+      }
+    }
+    const grid = finalizeHourDayGrid(dayNumbers, counts, additions, deletions, sizes, 0, 0)
+    grid.before = Math.max(0, this.gridTotal - grid.total - grid.after)
+    return grid
+  }
+
+  /** Default rolling hour × day grid for the current playback position. */
+  get hourDay(): HourDayGrid {
+    return this.hourDayGrid(HOUR_DAY_DAYS)
   }
 }
 

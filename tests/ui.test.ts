@@ -698,7 +698,7 @@ describe('panels', () => {
     await wrapper.vm.$nextTick()
 
     const canvases = wrapper.findAll('canvas')
-    expect(canvases).toHaveLength(2)
+    expect(canvases).toHaveLength(3)
     for (const canvas of canvases) {
       const element = canvas.element as HTMLCanvasElement
       // The bug: a probe height made the cells (and the canvas) ~1000px tall.
@@ -708,27 +708,40 @@ describe('panels', () => {
     vi.restoreAllMocks()
   })
 
-  it('activity panel draws both heatmaps from the timeline', () => {
-    const at = (index: number, timestamp: number): RawCommit => ({ ...rawCommit(index), timestamp })
+  it('activity panel draws every heatmap from the timeline', async () => {
+    const at = (index: number, timestamp: number, additions = 0, deletions = 0): RawCommit => ({
+      ...rawCommit(index),
+      timestamp,
+      files: [{ path: `src/file-${index}.ts`, kind: 'add', additions, deletions }],
+    })
     const timeline = buildTimeline(repo, [
-      at(0, Date.UTC(2024, 2, 6, 14, 30)), // Wednesday
-      at(1, Date.UTC(2024, 2, 6, 14, 50)), // Wednesday, same hour
-      at(2, Date.UTC(2024, 2, 8, 9, 0)), // Friday
+      at(0, Date.UTC(2024, 2, 6, 14, 30), 10, 2), // Wednesday
+      at(1, Date.UTC(2024, 2, 6, 14, 50), 5, 0), // Wednesday, same hour
+      at(2, Date.UTC(2024, 2, 8, 9, 0), 20, 5), // Friday
     ])
     vi.spyOn(controller, 'currentTimeline', 'get').mockReturnValue(timeline)
     store.hud = hudAt(Date.UTC(2024, 2, 8, 12, 0))
     const wrapper = mount(ActivityPanel)
 
-    // Both charts are present, with their axes and summaries.
-    expect(wrapper.findAll('canvas')).toHaveLength(2)
+    // Every chart is present, with its axes and summaries.
+    expect(wrapper.findAll('canvas')).toHaveLength(3)
     expect(wrapper.text()).toContain('Commits per weekday and hour')
+    expect(wrapper.text()).toContain('Commit density and size · last 30 days')
     expect(wrapper.text()).toContain('Contributions · last 53 weeks')
     expect(wrapper.text()).toContain('3 commits')
     expect(wrapper.text()).toContain('Wed 14:00')
     expect(wrapper.text()).toContain('busiest Wed 14:00 (2)')
+    expect(wrapper.text()).toContain('42 lines changed')
+    expect(wrapper.text()).toContain('largest 2024-03-08 09:00 (25 lines)')
     // The window ends with the Saturday of the current week.
     expect(wrapper.text()).toContain('→ 2024-03-09')
     expect(wrapper.text()).toContain('Right column is the current week')
+    expect(wrapper.text()).toContain('Vertical: hour of day (UTC) · horizontal: day (UTC) · inner mark: lines changed')
+
+    // Hovering the new heatmap names the day, hour, density and size.
+    const canvas = wrapper.findAll('canvas')[1]
+    await canvas.trigger('mousemove', { clientX: 350, clientY: 90 })
+    expect(wrapper.text()).toContain('2024-03-08 (Fri) 09:00 UTC · 1 commit · 25 lines (+20 / −5)')
     vi.restoreAllMocks()
   })
 
@@ -836,7 +849,8 @@ describe('panels', () => {
     // part of the video.
     expect(text).toContain('60 fps (fixed)')
     expect(text).toContain('follows the playback speed')
-    expect(text).toContain('the timeline, the overview, the weekday/hour heatmap and the contribution calendar')
+    expect(text).toContain('the timeline, the overview, the weekday/hour heatmap')
+    expect(text).toContain('the contribution calendar')
     expect(text).toContain('WebM · VP9 (default)')
     expect(text).toContain('MP4 · H.264 (optional)')
     expect(text).toContain('Render animation')

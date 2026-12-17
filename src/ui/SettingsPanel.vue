@@ -776,7 +776,7 @@ onMounted(() => {
                 {{ playbackSpeed }}/{{ EXPORT_FPS_LABEL }} s and is encoded as soon as it is drawn, so the result does not
                 depend on how fast this machine is. Frames are never buffered — only the compressed stream is kept.
                 The video includes the info panel, the timeline, the overview, the weekday/hour heatmap and the
-                contribution calendar.
+                contribution calendar, plus the hour/day commit density and size heatmap.
               </p>
 
               <div class="record-row">

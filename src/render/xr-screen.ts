@@ -20,7 +20,7 @@
 
 import * as THREE from 'three'
 import type { ActivityBucket } from '../timeline/types'
-import type { ContributionCalendar, WeekdayHourGrid } from '../timeline/activity'
+import type { ContributionCalendar, HourDayGrid, WeekdayHourGrid } from '../timeline/activity'
 import type { SizeMode } from '../sim/simulation'
 import { XR_CAMERA_VIEWS, type XrCameraView } from './xr'
 import { formatBytes } from '../util/format'
@@ -28,6 +28,7 @@ import { drawInfoPanel, fitText, wrapText, type InfoPanelModel } from './info-pa
 import {
   drawActivityBars,
   drawContributionCalendar,
+  drawHourDayHeatmap,
   drawPanel,
   drawWeekdayHour,
   SHADES,
@@ -236,8 +237,10 @@ export interface XrScreenState {
   activity: {
     grid: WeekdayHourGrid
     calendar: ContributionCalendar
+    hourDay?: HourDayGrid
     summary: string
     calendarSummary: string
+    hourDaySummary?: string
   }
   settings: XrScreenSettings
   projects: { name: string; commits: number; authors: number }[]
@@ -1076,12 +1079,16 @@ function drawActivity(ctx: CanvasRenderingContext2D, layout: XrScreenLayout, sta
   drawContentChrome(ctx, content)
   drawModalTitle(ctx, content, 'Activity', state.activity.summary)
   const gap = 16
-  const cardWidth = (content.width - 48 - gap) / 2
+  const hourDay = state.activity.hourDay
+  const cardCount = hourDay ? 3 : 2
+  const cardWidth = (content.width - 32 - gap * (cardCount - 1)) / cardCount
   const cardHeight = content.height - 100
-  const cards = [
-    { x: content.x + 16, y: content.y + 84, width: cardWidth, height: cardHeight },
-    { x: content.x + 16 + cardWidth + gap, y: content.y + 84, width: cardWidth, height: cardHeight },
-  ]
+  const cards = Array.from({ length: cardCount }, (_, index) => ({
+    x: content.x + 16 + index * (cardWidth + gap),
+    y: content.y + 84,
+    width: cardWidth,
+    height: cardHeight,
+  }))
 
   for (const [index, card] of cards.entries()) {
     drawPanel(ctx, card.x, card.y, card.width, card.height, {
@@ -1098,6 +1105,26 @@ function drawActivity(ctx: CanvasRenderingContext2D, layout: XrScreenLayout, sta
         width: card.width - 28,
         height: card.height - 76,
         grid: state.activity.grid,
+        font: font(12),
+        clear: false,
+      })
+      ctx.restore()
+    } else if (index === 1 && hourDay) {
+      drawLabel(ctx, 'Commit density and size', card.x + 14, card.y + 24, 17, TEXT_STRONG, '600')
+      drawLabel(
+        ctx,
+        state.activity.hourDaySummary ?? 'Hours (UTC) vertical · days horizontal',
+        card.x + 14,
+        card.y + 46,
+        13,
+        TEXT_COLOR,
+      )
+      ctx.save()
+      ctx.translate(card.x + 14, card.y + 62)
+      drawHourDayHeatmap(ctx, {
+        width: card.width - 28,
+        height: card.height - 76,
+        grid: hourDay,
         font: font(12),
         clear: false,
       })

@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import { ExportOverlay, overlayLayout, type OverlayFrame, type OverlayRect } from '../src/engine/export/overlay'
 import { MINIMAP_DOT_COLORS } from '../src/render/minimap'
+import { SHADES, SIZE_MARKER_COLOR } from '../src/render/overlays'
+import type { TimelineCommit } from '../src/timeline/types'
 import type { Simulation, SimNode } from '../src/sim/simulation'
 
 /**
@@ -326,6 +328,56 @@ describe('export overlay overview', () => {
       const arms = recording.points.filter((point) => inside(map, point.x, point.y, 10))
       expect(arms.length).toBeGreaterThan(0)
     }
+  })
+
+  it('draws the hour × day commit density and size heatmap', () => {
+    const frame = fakeFrame(1280, 720)
+    const commit: TimelineCommit = {
+      index: 0,
+      sha: 'abc',
+      shortSha: 'abc',
+      parents: [],
+      isMerge: false,
+      timestamp: Date.UTC(2021, 0, 10, 14, 10),
+      authorId: 'a1',
+      message: 'change',
+      subject: 'change',
+      body: '',
+      changes: [],
+      filesKnown: true,
+      filesTruncated: false,
+      additions: 120,
+      deletions: 30,
+    }
+    const ctx = context()
+    const overlay = new ExportOverlay([commit], [], { repository: 'acme/widget' })
+    overlay.draw(ctx, frame)
+    const recording = ctx as unknown as RecordingContext
+
+    // The panel title sits in the activity column, above its own heatmap.
+    const title = recording.texts.find((call) => call.text === 'Density & size · hour × day')
+    expect(title).toBeDefined()
+    expect(title!.x).toBeGreaterThan(frame.width / 2)
+
+    // The cell is shaded by density and carries the bright size marker.
+    const layout = overlayLayout(frame.width, frame.height)
+    const marker = recording.fills.find(
+      (fill) => fill.fill === SIZE_MARKER_COLOR && inside(layout.charts, fill.x, fill.y, 2),
+    )
+    expect(marker).toBeDefined()
+    const shade = recording.fills.find(
+      (fill) => SHADES.includes(fill.fill) && inside(layout.charts, fill.x, fill.y, 2) && fill.width > 2,
+    )
+    expect(shade).toBeDefined()
+
+    // Turning the panel off removes it while keeping the other activity charts.
+    const offCtx = context()
+    const off = new ExportOverlay([commit], [], { density: false })
+    off.draw(offCtx, frame)
+    const offTexts = (offCtx as unknown as RecordingContext).texts.map((call) => call.text)
+    expect(offTexts.some((text) => text.includes('Density & size'))).toBe(false)
+    expect(offTexts.some((text) => text.includes('Commits per weekday and hour'))).toBe(true)
+    expect(offTexts.some((text) => text.includes('Contributions'))).toBe(true)
   })
 
   it('skips the whole overview when overview: false', () => {

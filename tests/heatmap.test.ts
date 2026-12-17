@@ -6,6 +6,8 @@ import {
   dailyActivity,
   dayNumber,
   dayStartMs,
+  HOUR_DAY_DAYS,
+  hourDayGrid,
   shadeLevel,
   weekdayHourGrid,
   weekdayOfDay,
@@ -14,15 +16,15 @@ import {
 import type { TimelineCommit } from '../src/timeline/types'
 
 /**
- * Heatmap aggregations: weekday × hour density and the sliding contribution
- * calendar. Both bucket by UTC so the same history always produces the same
- * charts.
+ * Heatmap aggregations: weekday × hour density, hour × day density/size and the
+ * sliding contribution calendar. All bucket by UTC so the same history always
+ * produces the same charts.
  */
 
-function commit(timestamp: number): TimelineCommit {
+function commit(timestamp: number, additions = 0, deletions = 0): TimelineCommit {
   return {
     index: 0,
-    sha: `sha-${timestamp}`,
+    sha: `sha-${timestamp}-${additions}-${deletions}`,
     shortSha: 'sha',
     parents: [],
     isMerge: false,
@@ -34,8 +36,8 @@ function commit(timestamp: number): TimelineCommit {
     changes: [],
     filesKnown: true,
     filesTruncated: false,
-    additions: 0,
-    deletions: 0,
+    additions,
+    deletions,
   }
 }
 
@@ -101,6 +103,104 @@ describe('weekdayHourGrid', () => {
     expect(empty.counts).toHaveLength(7)
     expect(empty.counts[0]).toHaveLength(24)
     expect(weekdayHourGrid([commit(0), commit(Number.NaN)]).total).toBe(0)
+  })
+})
+
+describe('hourDayGrid', () => {
+  it('buckets density and commit size by UTC hour and day', () => {
+    const grid = hourDayGrid(
+      [
+        commit(WEDNESDAY_1430, 10, 2),
+        commit(WEDNESDAY_1430 + 10 * 60_000, 5, 0),
+        commit(WEDNESDAY_1430 + 2 * 3_600_000, 100, 50), // 16:30
+        commit(Date.UTC(2024, 2, 10, 9, 5), 7, 3), // Sunday 09:05
+      ],
+      WEDNESDAY_1430 + 4 * DAY_ONE,
+    )
+    expect(grid.days).toHaveLength(HOUR_DAY_DAYS)
+    expect(grid.days[grid.days.length - 1]).toBe(dayNumber(WEDNESDAY_1430 + 4 * DAY_ONE))
+    const wednesday = grid.days.indexOf(dayNumber(WEDNESDAY_1430))
+    expect(wednesday).toBeGreaterThanOrEqual(0)
+
+    expect(grid.total).toBe(4)
+    expect(grid.totalSize).toBe(177)
+    expect(grid.totalAdditions).toBe(122)
+    expect(grid.totalDeletions).toBe(55)
+    expect(grid.counts[14][wednesday]).toBe(2)
+    expect(grid.sizes[14][wednesday]).toBe(17)
+    expect(grid.additions[14][wednesday]).toBe(15)
+    expect(grid.deletions[14][wednesday]).toBe(2)
+    expect(grid.counts[16][wednesday]).toBe(1)
+    expect(grid.sizes[16][wednesday]).toBe(150)
+    expect(grid.counts[9][wednesday + 4]).toBe(1)
+
+    expect(grid.max).toBe(2)
+    expect(grid.maxSize).toBe(150)
+    expect(grid.busiest).toEqual({
+      day: dayNumber(WEDNESDAY_1430),
+      hour: 14,
+      count: 2,
+      additions: 15,
+      deletions: 2,
+      size: 17,
+    })
+    expect(grid.largest).toEqual({
+      day: dayNumber(WEDNESDAY_1430),
+      hour: 16,
+      count: 1,
+      additions: 100,
+      deletions: 50,
+      size: 150,
+    })
+  })
+
+  it('slides the 30-day window and counts what falls out of it', () => {
+    const old = WEDNESDAY_1430 - 40 * DAY_ONE
+    const commits = [commit(old, 3, 1), commit(WEDNESDAY_1430, 8, 2)]
+    const grid = hourDayGrid(commits, WEDNESDAY_1430)
+    expect(grid.total).toBe(1)
+    expect(grid.totalSize).toBe(10)
+    expect(grid.before).toBe(1)
+    expect(grid.after).toBe(0)
+    expect(grid.days[grid.days.length - 1]).toBe(dayNumber(WEDNESDAY_1430))
+    expect(grid.days[0]).toBe(dayNumber(WEDNESDAY_1430) - HOUR_DAY_DAYS + 1)
+
+    const later = hourDayGrid(commits, WEDNESDAY_1430 + 8 * DAY_ONE)
+    expect(later.days[later.days.length - 1]).toBe(dayNumber(WEDNESDAY_1430) + 8)
+    expect(later.total).toBe(1)
+    expect(later.before).toBe(1)
+
+    const muchLater = hourDayGrid(commits, WEDNESDAY_1430 + 200 * DAY_ONE)
+    expect(muchLater.total).toBe(0)
+    expect(muchLater.before).toBe(2)
+    expect(muchLater.busiest).toBeNull()
+    expect(muchLater.largest).toBeNull()
+  })
+
+  it('only counts commits up to the current playback time', () => {
+    const commits = [commit(WEDNESDAY_1430, 4, 1), commit(WEDNESDAY_1430 + 2 * DAY_ONE, 9, 0)]
+    const early = hourDayGrid(commits, WEDNESDAY_1430)
+    expect(early.total).toBe(1)
+    expect(early.totalSize).toBe(5)
+    expect(early.after).toBe(0)
+    expect(hourDayGrid(commits, WEDNESDAY_1430 + 2 * DAY_ONE).total).toBe(2)
+    expect(hourDayGrid(commits, WEDNESDAY_1430 + 2 * DAY_ONE).totalSize).toBe(14)
+  })
+
+  it('handles an empty history and malformed values', () => {
+    const empty = hourDayGrid([], WEDNESDAY_1430)
+    expect(empty.total).toBe(0)
+    expect(empty.totalSize).toBe(0)
+    expect(empty.max).toBe(0)
+    expect(empty.maxSize).toBe(0)
+    expect(empty.busiest).toBeNull()
+    expect(empty.largest).toBeNull()
+    expect(empty.counts).toHaveLength(24)
+    for (const row of empty.counts) expect(row).toHaveLength(HOUR_DAY_DAYS)
+    expect(hourDayGrid([commit(0), commit(Number.NaN)], WEDNESDAY_1430).total).toBe(0)
+    const negative = hourDayGrid([commit(WEDNESDAY_1430, Number.NaN, -5)], WEDNESDAY_1430)
+    expect(negative.total).toBe(1)
+    expect(negative.totalSize).toBe(0)
   })
 })
 
@@ -220,6 +320,7 @@ describe('ActivityCursor', () => {
     cursor.advanceTo(WEDNESDAY_1430)
     expect(cursor.grid.total).toBe(1)
     expect(cursor.daily.total).toBe(1)
+    expect(cursor.hourDayGrid().total).toBe(1)
 
     // A new timeline resets the cursor.
     cursor.setCommits([commit(WEDNESDAY_1430 + 5 * DAY_ONE)])
@@ -239,11 +340,16 @@ describe('ActivityCursor', () => {
       cursor.advanceTo(until)
       const grid = weekdayHourGrid(commits, { until })
       const daily = dailyActivity(commits, { until })
+      const hourDay = hourDayGrid(commits, until)
       expect(cursor.grid.total).toBe(grid.total)
       expect(cursor.grid.max).toBe(grid.max)
       expect(cursor.grid.counts).toEqual(grid.counts)
       expect(cursor.daily.total).toBe(daily.total)
       expect(cursor.daily.counts).toEqual(daily.counts)
+      expect(cursor.hourDayGrid().counts).toEqual(hourDay.counts)
+      expect(cursor.hourDayGrid().sizes).toEqual(hourDay.sizes)
+      expect(cursor.hourDayGrid().total).toBe(hourDay.total)
+      expect(cursor.hourDayGrid().before).toBe(hourDay.before)
     }
   })
 })
