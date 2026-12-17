@@ -16,8 +16,8 @@ export const WEEKDAY_SHORT = ['S', 'M', 'T', 'W', 'T', 'F', 'S']
 export const MONTH_LABELS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
 /** Columns in the contribution calendar: 53 weeks covers a year plus a day. */
 export const CALENDAR_WEEKS = 53
-/** Days in the hour × day density and size heatmap (the most recent month). */
-export const HOUR_DAY_DAYS = 30
+/** Days in the hour × day density and size heatmap: one whole year, pixel by pixel. */
+export const HOUR_DAY_DAYS = 365
 /** Hours shown vertically in the hour × day heatmap. */
 export const HOUR_DAY_HOURS = 24
 
@@ -203,10 +203,10 @@ function emptyHourDayRows(columns: number): number[][] {
 /**
  * Commit density (count) and size (lines changed) per UTC hour and day.
  *
- * The grid shows the most recent `days` days ending with the day of
- * `currentMs`; the rightmost column is always the current day. Only commits at
- * or before `currentMs` are counted, so scrubbing backwards removes the future
- * and playing forwards slides the window.
+ * The grid shows the most recent `days` days (a whole year by default, one
+ * column per day) ending with the day of `currentMs`; the rightmost column is
+ * always the current day. Only commits at or before `currentMs` are counted, so
+ * scrubbing backwards removes the future and playing forwards slides the window.
  */
 export function hourDayGrid(
   commits: readonly TimelineCommit[],

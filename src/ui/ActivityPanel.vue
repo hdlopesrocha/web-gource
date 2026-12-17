@@ -275,7 +275,10 @@ watch(currentMs, () => scheduleDraw())
           <canvas ref="hourDayCanvas" @mousemove="onHourDayMove" @mouseleave="hourDayHover = null" />
         </div>
         <p class="faint hint">
-          {{ hourDayHover ?? 'Vertical: hour of day (UTC) · horizontal: day (UTC) · inner mark: lines changed' }}
+          {{
+            hourDayHover ??
+            `Vertical: hour of day (UTC) · horizontal: every day of the last ${HOUR_DAY_DAYS} days (UTC) · inner mark: lines changed`
+          }}
         </p>
         <div class="legend">
           <span class="faint">Less</span>
@@ -312,7 +315,7 @@ watch(currentMs, () => scheduleDraw())
   position: absolute;
   right: 12px;
   top: 68px;
-  width: min(400px, calc(100vw - 24px));
+  width: min(460px, calc(100vw - 24px));
   max-height: calc(100vh - 260px);
   padding: 14px;
   display: flex;

@@ -726,7 +726,7 @@ describe('panels', () => {
     // Every chart is present, with its axes and summaries.
     expect(wrapper.findAll('canvas')).toHaveLength(3)
     expect(wrapper.text()).toContain('Commits per weekday and hour')
-    expect(wrapper.text()).toContain('Commit density and size · last 30 days')
+    expect(wrapper.text()).toContain('Commit density and size · last 365 days')
     expect(wrapper.text()).toContain('Contributions · last 53 weeks')
     expect(wrapper.text()).toContain('3 commits')
     expect(wrapper.text()).toContain('Wed 14:00')
@@ -736,12 +736,14 @@ describe('panels', () => {
     // The window ends with the Saturday of the current week.
     expect(wrapper.text()).toContain('→ 2024-03-09')
     expect(wrapper.text()).toContain('Right column is the current week')
-    expect(wrapper.text()).toContain('Vertical: hour of day (UTC) · horizontal: day (UTC) · inner mark: lines changed')
+    expect(wrapper.text()).toContain(
+      'Vertical: hour of day (UTC) · horizontal: every day of the last 365 days (UTC) · inner mark: lines changed',
+    )
 
     // Hovering the new heatmap names the day, hour, density and size.
     const canvas = wrapper.findAll('canvas')[1]
-    await canvas.trigger('mousemove', { clientX: 350, clientY: 90 })
-    expect(wrapper.text()).toContain('2024-03-08 (Fri) 09:00 UTC · 1 commit · 25 lines (+20 / −5)')
+    await canvas.trigger('mousemove', { clientX: 358, clientY: 70 })
+    expect(wrapper.text()).toContain('2024-03-06 (Wed) 14:00 UTC · 2 commits · 17 lines (+15 / −2)')
     vi.restoreAllMocks()
   })
 

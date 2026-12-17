@@ -187,30 +187,35 @@ export function drawWeekdayHour(ctx: CanvasRenderingContext2D, options: WeekdayH
   }
 }
 
-/** Cell geometry of the hour × day density/size chart, shared with hit-testing. */
+/**
+ * Cell geometry of the hour × day density/size chart, shared with hit-testing.
+ *
+ * A whole year has 365 day columns, so each column is drawn as a single tiny
+ * pixel-wide strip with no gap; rows are the 24 hours.
+ */
 export function hourDayLayout(width: number, height: number, columns: number): ChartLayout {
   const count = Math.max(1, Math.floor(columns))
-  const labelWidth = Math.max(22, Math.round(width * 0.085))
-  const labelHeight = Math.max(12, Math.round(width * 0.04))
-  const gap = Math.max(1, Math.round(width * 0.0035))
-  const cellWidth = Math.max(2, Math.floor((width - labelWidth - gap * Math.max(0, count - 1)) / count))
-  const cellHeight = Math.max(2, Math.floor((height - labelHeight - gap * (HOUR_DAY_HOURS - 1)) / HOUR_DAY_HOURS))
+  const labelWidth = Math.max(22, Math.round(width * 0.06))
+  const labelHeight = Math.max(12, Math.round(width * 0.03))
+  const gap = 0
+  const cellWidth = Math.max(0.5, (width - labelWidth) / count)
+  const cellHeight = Math.max(1, Math.floor((height - labelHeight) / HOUR_DAY_HOURS))
   return { cellWidth, cellHeight, gap, labelWidth, labelHeight }
 }
 
 /**
  * Natural height of the hour × day heatmap at a given width.
  *
- * The 24 hour rows stay compact so the whole chart fits the activity panel;
- * the width decides how wide (and how tall) each row is.
+ * The 24 hour rows stay compact while each day gets its own pixel column, so
+ * the complete year fits in the activity panel as a dense heatmap strip.
  */
 export function hourDayChartHeight(
   width: number,
   columns: number,
-  cellHeight = Math.max(5, Math.min(8, Math.round(width / 55))),
+  cellHeight = Math.max(3, Math.min(5, Math.round(width / 100))),
 ): number {
-  const { gap, labelHeight } = hourDayLayout(width, 0, columns)
-  return labelHeight + HOUR_DAY_HOURS * (cellHeight + gap)
+  const { labelHeight } = hourDayLayout(width, 0, columns)
+  return labelHeight + HOUR_DAY_HOURS * cellHeight
 }
 
 export interface HourDayOptions {
@@ -225,8 +230,9 @@ export interface HourDayOptions {
 /**
  * Commit density and size per UTC hour (vertical) and day (horizontal).
  *
- * The cell shade encodes the commit count (density); a bright inner square
- * scaled by the square root of the cell's line churn encodes commit size.
+ * Every day of the full-year window is one pixel-wide column; the cell shade
+ * encodes the commit count (density) and a bright inner mark scaled by the
+ * square root of the cell's line churn encodes commit size.
  */
 export function drawHourDayHeatmap(ctx: CanvasRenderingContext2D, options: HourDayOptions): void {
   const { width, height, grid } = options
@@ -240,6 +246,8 @@ export function drawHourDayHeatmap(ctx: CanvasRenderingContext2D, options: HourD
     labelWidth,
     labelHeight,
   } = hourDayLayout(width, height, columns)
+  const gridWidth = cell * columns
+  const gridHeight = rowHeight * HOUR_DAY_HOURS
 
   ctx.font = options.font ?? `${Math.max(8, Math.round(width / 36))}px "Inter", system-ui, sans-serif`
   ctx.textBaseline = 'middle'
@@ -251,31 +259,41 @@ export function drawHourDayHeatmap(ctx: CanvasRenderingContext2D, options: HourD
     ctx.fillText(String(hour).padStart(2, '0'), labelWidth - gap * 2, labelHeight + hour * (rowHeight + gap) + rowHeight / 2)
   }
 
-  // Day labels along the top, spaced so they never collide.
+  // Month labels along the top, on the column where each month starts.
   ctx.textAlign = 'center'
-  const labelStep = Math.max(1, Math.ceil(columns / 6))
-  for (let column = 0; column < columns; column += labelStep) {
+  for (let column = 0; column < columns; column += 1) {
     const day = grid.days[column] ?? 0
     const date = new Date(day * DAY_MS)
-    const label = `${MONTH_LABELS[date.getUTCMonth()]} ${date.getUTCDate()}`
+    if (date.getUTCDate() !== 1) continue
+    const label = MONTH_LABELS[date.getUTCMonth()]
     ctx.fillText(label, labelWidth + column * (cell + gap) + cell / 2, labelHeight / 2)
   }
+
+  // Empty cells share one background pass; only lit cells get their own fill.
+  ctx.fillStyle = SHADES[0]
+  ctx.fillRect(labelWidth, labelHeight, gridWidth, gridHeight)
 
   for (let hour = 0; hour < HOUR_DAY_HOURS; hour += 1) {
     const y = labelHeight + hour * (rowHeight + gap)
     for (let column = 0; column < columns; column += 1) {
-      const x = labelWidth + column * (cell + gap)
       const count = grid.counts[hour]?.[column] ?? 0
+      if (count <= 0) continue
+      const x = labelWidth + column * (cell + gap)
       ctx.fillStyle = SHADES[shadeLevel(count, grid.max)]
       ctx.fillRect(x, y, cell, rowHeight)
 
       const size = grid.sizes[hour]?.[column] ?? 0
-      if (count > 0 && size > 0 && grid.maxSize > 0) {
+      if (size > 0 && grid.maxSize > 0) {
         const ratio = Math.sqrt(Math.min(1, size / grid.maxSize))
-        const base = Math.min(cell, rowHeight)
-        const marker = Math.max(1.5, base * (0.28 + 0.62 * ratio))
+        const markerWidth = Math.max(Math.min(cell, 1), cell * (0.35 + 0.5 * ratio))
+        const markerHeight = Math.max(1, rowHeight * (0.25 + 0.65 * ratio))
         ctx.fillStyle = SIZE_MARKER_COLOR
-        ctx.fillRect(x + (cell - marker) / 2, y + (rowHeight - marker) / 2, marker, marker)
+        ctx.fillRect(
+          x + (cell - markerWidth) / 2,
+          y + (rowHeight - markerHeight) / 2,
+          markerWidth,
+          markerHeight,
+        )
       }
     }
   }

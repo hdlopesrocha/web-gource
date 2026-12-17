@@ -187,8 +187,9 @@ const shortcuts: { keys: string; action: string }[] = [
         <p class="muted small">
           The Activity panel (<kbd>H</kbd>) shows when the work happened. The first chart is a density heatmap of
           commits per weekday and hour of day (UTC) — horizontal is the hour, vertical the weekday. The second is
-          an hour × day heatmap for the last 30 days — hours run vertically, days horizontally — where the cell
-          shade shows commit density and the inner mark shows the commit size in lines changed. The third is a
+          a pixel-by-pixel hour × day heatmap for the whole year (the last 365 days) — hours run vertically and
+          every day gets its own column horizontally — where the cell shade shows commit density and the inner
+          mark shows the commit size in lines changed. The third is a
           GitHub-style contribution calendar for the last 53 weeks, where the rightmost column is the week of the
           current commit date, so it slides as the animation plays and days that have not happened yet stay empty.
           All charts count only what has already happened at the playback position — scrubbing backwards removes

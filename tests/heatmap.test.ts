@@ -154,10 +154,11 @@ describe('hourDayGrid', () => {
     })
   })
 
-  it('slides the 30-day window and counts what falls out of it', () => {
-    const old = WEDNESDAY_1430 - 40 * DAY_ONE
+  it('slides the whole-year window and counts what falls out of it', () => {
+    const old = WEDNESDAY_1430 - 400 * DAY_ONE
     const commits = [commit(old, 3, 1), commit(WEDNESDAY_1430, 8, 2)]
     const grid = hourDayGrid(commits, WEDNESDAY_1430)
+    expect(grid.days).toHaveLength(365)
     expect(grid.total).toBe(1)
     expect(grid.totalSize).toBe(10)
     expect(grid.before).toBe(1)
@@ -170,7 +171,7 @@ describe('hourDayGrid', () => {
     expect(later.total).toBe(1)
     expect(later.before).toBe(1)
 
-    const muchLater = hourDayGrid(commits, WEDNESDAY_1430 + 200 * DAY_ONE)
+    const muchLater = hourDayGrid(commits, WEDNESDAY_1430 + 400 * DAY_ONE)
     expect(muchLater.total).toBe(0)
     expect(muchLater.before).toBe(2)
     expect(muchLater.busiest).toBeNull()

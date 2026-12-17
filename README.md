@@ -622,10 +622,10 @@ The Activity panel (`H`, or the button in the header) answers "when did this wor
 
 * **commits per weekday and hour** — a 7 × 24 density grid in UTC, with a hover readout per cell and the busiest
   slot in the header;
-* **commit density and size per hour and day** — a 24 × 30 heatmap of the last 30 days in UTC, with hours vertically
-  and days horizontally (the newest day is the rightmost column). The cell shade shows the commit count (density)
-  and the bright inner square scales with the commit size (lines added plus deleted); hovering a cell reads out
-  the date, hour, commits, total lines and the `+`/`−` split;
+* **commit density and size per hour and day** — a pixel-by-pixel 24 × 365 heatmap of the whole year in UTC, with
+  hours vertically and one pixel-wide column per day horizontally (the newest day is the rightmost column). The
+  cell shade shows the commit count (density) and the bright inner mark scales with the commit size (lines added
+  plus deleted); hovering a cell reads out the date, hour, commits, total lines and the `+`/`−` split;
 * **contributions over the last 53 weeks** — a GitHub-style calendar of per-day commit counts, five shade steps
   and month labels. The rightmost column is always the week of the *current* commit date, so the calendar slides
   as playback advances (and days that have not happened yet stay empty).
@@ -717,8 +717,8 @@ Export uses `MediaRecorder` with `HTMLCanvasElement.captureStream()` — everyth
   changed file, refreshed, expired and capped, beams fade, follow both endpoints, scale with zoom
   and respect their capacity;
 * activity heatmaps: UTC weekday × hour and hour × day buckets, commit density and line-churn size,
-  the sliding 30-day and 53-week windows, playback-position pruning, and the incremental cursor used
-  by the export;
+  the pixel-by-pixel 365-day and 53-week sliding windows, playback-position pruning, and the incremental
+  cursor used by the export;
 * branch lines: endpoints stay outside both spheres, a branch between touching spheres is dropped,
   the material stays opaque so the node pass occludes it, and the dimming is baked into the vertex
   colours;
