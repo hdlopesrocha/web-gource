@@ -51,9 +51,15 @@ android/
 `dist/` into generated `assets/www`. `MainActivity` loads
 `https://appassets.androidplatform.net/index.html`. `WebAssets.java` intercepts same-host requests in
 `WebViewClient.shouldInterceptRequest` and returns the bundled asset with the correct MIME type, `utf-8` encoding for
-text assets, `Cache-Control: no-cache`, `X-Content-Type-Options: nosniff`, extensionless SPA fallback to
-`index.html`, and rejection of `..` paths and `.apk` files. This secure origin enables WebGL, Web Audio, IndexedDB,
-localStorage, `crypto`, `getUserMedia` and service-worker-free local caching without an on-phone server.
+text assets, `X-Content-Type-Options: nosniff`, extensionless SPA fallback to `index.html`, and rejection of `..`
+paths and `.apk` files. Asset responses are cacheable across launches: content-hashed `/assets/*` files use
+`Cache-Control: public, max-age=31536000, immutable` (safe because Vite changes the filename whenever content
+changes), while `index.html` uses `Cache-Control: public, max-age=0, must-revalidate` with a strong ETag derived from
+app versionCode/lastUpdateTime + path. `LocalAssetClient.shouldInterceptRequest` forwards `request.getRequestHeaders()`
+to `WebAssets`, which answers matching `If-None-Match` requests with `304 Not Modified` and an empty body. WebView
+runs with `LOAD_DEFAULT`, so it can use its HTTP disk cache for the shell and external API responses as well as the
+web app's persistent IndexedDB (`web-gource` database) payload cache. This secure origin enables WebGL, Web Audio,
+IndexedDB, localStorage, `crypto`, `getUserMedia` and service-worker-free local caching without an on-phone server.
 `usesCleartextTraffic="false"` and `MIXED_CONTENT_NEVER_ALLOW` keep the app HTTPS-only; GitHub and GitLab REST
 requests are made directly by the WebView (both allow CORS from the app origin).
 
@@ -129,6 +135,8 @@ builds or selects the signed APK, verifies it with `apksigner`/`aapt`, and publi
 - `npm run build` — production web bundle.
 - `cd android && ./gradlew :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease :app:lintDebug -PskipWebBuild`
   — Android JVM tests, debug/release APKs and lint passed.
+- Android asset cache policy tests in `PlatformUtilsTest`: immutable hashed-asset headers, revalidating shell
+  headers, version/path-sensitive ETags and strong/weak/wildcard `If-None-Match` handling.
 - `apksigner verify --print-certs WebGource-release.apk` — signed APK verified (v2 scheme, one signer).
 - `aapt dump badging WebGource-release.apk` — `com.hdlopesrocha.webgource`, versionName `1.0.0`, versionCode `10000`,
   minSdk 26, targetSdk 35, label `Web Gource`.

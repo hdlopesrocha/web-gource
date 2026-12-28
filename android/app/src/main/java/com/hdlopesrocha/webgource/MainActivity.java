@@ -268,6 +268,8 @@ public class MainActivity extends Activity implements SensorEventListener {
         s.setBuiltInZoomControls(false);
         s.setDisplayZoomControls(false);
         s.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+        // Respect HTTP cache headers: immutable hashed assets are reused across launches,
+        // while the HTML shell revalidates with ETag/304 instead of re-downloading.
         s.setCacheMode(WebSettings.LOAD_DEFAULT);
         s.setTextZoom(100);
         s.setSupportMultipleWindows(false);
@@ -933,7 +935,7 @@ public class MainActivity extends Activity implements SensorEventListener {
             if (uri == null || !PlatformUtils.isTrustedOrigin(uri.getScheme(), uri.getHost())) {
                 return null;
             }
-            return WebAssets.serve(MainActivity.this, uri.getPath());
+            return WebAssets.serve(MainActivity.this, uri.getPath(), request.getRequestHeaders());
         }
 
         @Override

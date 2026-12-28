@@ -1,15 +1,83 @@
 package com.hdlopesrocha.webgource;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.Locale;
+import java.util.Map;
 
 /** Pure-Java Android helper policies kept testable on the JVM (no Android classes). */
 final class PlatformUtils {
     static final String APP_HOST = "appassets.androidplatform.net";
+    /** Vite emits content-hashed files under /assets/, so they never change in place. */
+    static final String IMMUTABLE_CACHE_CONTROL = "public, max-age=31536000, immutable";
+    /** The SPA shell keeps the same URL; revalidate it cheaply with ETag/304. */
+    static final String REVALIDATE_CACHE_CONTROL = "public, max-age=0, must-revalidate";
 
     private PlatformUtils() {}
 
     static boolean isTrustedOrigin(String scheme, String host) {
         return "https".equals(scheme) && APP_HOST.equals(host);
+    }
+
+    /** Normalize "/x", "x" and "www/x" so cache policy depends on the served path only. */
+    private static String normalizeAssetPath(String path) {
+        if (path == null) return "";
+        String result = path.trim();
+        while (result.startsWith("/")) result = result.substring(1);
+        if (result.startsWith("www/")) result = result.substring(4);
+        return "/" + result;
+    }
+
+    /** Hashed assets can be cached for a year; HTML/shell replies must revalidate. */
+    static String cacheControlForAsset(String assetPath) {
+        String normalized = normalizeAssetPath(assetPath);
+        if (normalized.startsWith("/assets/")) return IMMUTABLE_CACHE_CONTROL;
+        return REVALIDATE_CACHE_CONTROL;
+    }
+
+    /**
+     * Strong validator tied to the installed APK (versionCode + lastUpdateTime)
+     * and asset path. It changes whenever an app update replaces the bundle.
+     */
+    static String assetEtag(String assetPath, String versionStamp) {
+        String input = (versionStamp == null ? "" : versionStamp) + "|" + normalizeAssetPath(assetPath);
+        try {
+            byte[] hash = MessageDigest.getInstance("SHA-256")
+                    .digest(input.getBytes(StandardCharsets.UTF_8));
+            StringBuilder out = new StringBuilder(hash.length * 2 + 2);
+            out.append('"');
+            for (int i = 0; i < 8 && i < hash.length; i++) {
+                int value = hash[i] & 0xff;
+                if (value < 16) out.append('0');
+                out.append(Integer.toHexString(value));
+            }
+            return out.append('"').toString();
+        } catch (NoSuchAlgorithmException e) {
+            return "\"" + Integer.toHexString(input.hashCode()) + "\"";
+        }
+    }
+
+    /** RFC 7232 If-None-Match comparison (wildcard, strong and weak validators). */
+    static boolean matchesIfNoneMatch(String header, String etag) {
+        if (header == null || etag == null) return false;
+        for (String raw : header.split(",")) {
+            String token = raw.trim();
+            if (token.isEmpty()) continue;
+            if (token.equals("*") || token.equals(etag) || token.equals("W/" + etag)) return true;
+        }
+        return false;
+    }
+
+    /** True when a WebView conditional request can reuse its cached response. */
+    static boolean isNotModified(Map<String, String> headers, String etag) {
+        if (headers == null || etag == null) return false;
+        for (Map.Entry<String, String> entry : headers.entrySet()) {
+            if (entry.getKey() != null && entry.getKey().equalsIgnoreCase("if-none-match")) {
+                return matchesIfNoneMatch(entry.getValue(), etag);
+            }
+        }
+        return false;
     }
 
     static String sanitizeDownloadName(String raw) {

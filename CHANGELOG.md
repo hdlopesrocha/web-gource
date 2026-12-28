@@ -11,6 +11,16 @@ matching `## [version]` section by the GitHub Release workflow.
 Changes queued for the next release go here. Add the new version section with its
 release date when preparing a release.
 
+## [1.0.1] - 2026-12-28
+
+### Fixed
+
+- Android WebView now allows HTTP caching of bundled assets: content-hashed
+  JS/CSS assets use immutable one-year `Cache-Control` headers and `index.html`
+  revalidates with an APK-version ETag (`If-None-Match` → `304 Not Modified`),
+  while `LOAD_DEFAULT` keeps WebView's disk cache enabled for API requests.
+  Repeated launches reuse the installed web bundle instead of re-requesting it.
+
 ## [1.0.0] - 2026-12-28
 
 ### Added

@@ -92,10 +92,15 @@ cannot expose to a normal page.
 
 The Android app is a WebView shell (same architecture as Open Sky VR / Nostr Pub) with native bridges:
 
-* **Offline-first secure asset hosting** — the built `dist/` is copied into APK assets (`assets/www`) during
-  Gradle `preBuild`; `WebAssets.java` serves it at `https://appassets.androidplatform.net` with correct MIME types,
-  SPA extensionless fallback, no-cache/nosniff headers, and rejects `..`/APK paths. IndexedDB/localStorage,
-  WebGL, Canvas, Web Audio and fetch therefore run on a secure HTTPS origin without any web server on the phone.
+* **Offline-first secure asset hosting and caching** — the built `dist/` is copied into APK assets (`assets/www`)
+  during Gradle `preBuild`; `WebAssets.java` serves it at `https://appassets.androidplatform.net` with correct MIME
+  types, SPA extensionless fallback, nosniff headers, and rejection of `..`/APK paths. Content-hashed Vite files
+  under `/assets/*` are served with `Cache-Control: public, max-age=31536000, immutable`; `index.html` is served with
+  `Cache-Control: public, max-age=0, must-revalidate` plus a strong `ETag` and handles `If-None-Match` with `304 Not
+  Modified`. Together with WebView's normal `LOAD_DEFAULT` cache policy, repeated app launches reuse the bundled
+  assets and only revalidate the small shell instead of refetching/reparsing the JS/CSS bundle; API responses keep
+  using WebView's HTTP cache and the web app's persistent IndexedDB request cache. IndexedDB/localStorage, WebGL,
+  Canvas, Web Audio and fetch therefore run on a secure HTTPS origin without any web server on the phone.
   GitHub/GitLab API requests go directly from the WebView with the normal `INTERNET` permission and CORS rules.
 * **Native gyroscope head tracking** — `SensorManager` rotation vector (or game rotation vector fallback) is
   converted with `SensorManager.getQuaternionFromVector` and streamed to
