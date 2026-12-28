@@ -202,11 +202,11 @@ translated into actionable sentences, and no partially active XR state is left b
 \subsection{Immersive VR}
 VR sessions request real viewer position and orientation from WebXR and use Three's existing stereo XR rendering
 pipeline (one view per eye, eye-specific projection matrices and viewports). The repository root is scaled to fit
-a 1.5\,m-wide layout whose XY plane is centred at the walking-plane/floor origin ($z=0$), with no table-height or
-forward offset. Initial calibration maps the WebXR reference origin and axes directly onto that plane so objects
-stay fixed at their 3D positions in the plane where the user walks. Head movement is reflected immediately
-because the headset camera keeps the platform's local pose. Physical movement is translated through the
-locomotion system.
+a 1.5\,m-wide tabletop plane anchored in the walking-plane/floor frame: the plane is parallel to the floor, fixed
+at table height (1.0\,m) and placed 1.8\,m in front of the initial walking-plane origin. Initial calibration maps
+the WebXR reference origin and axes directly onto that frame so objects stay fixed at their 3D positions in world
+space while remaining visible in a forward-facing view. Head movement is reflected immediately because the
+headset camera keeps the platform's local pose. Physical movement is translated through the locomotion system.
 Near/far clipping planes are set to 0.05\,m and 500\,m while presenting and restored on exit.
 
 \subsection{Immersive AR}
@@ -292,8 +292,8 @@ projection of the converted forward vector and the target direction, leaving pit
 \subsection{Assumptions and scope}
 The conversion reads WebXR positions as metres in the active reference space and applies the chosen movement
 multiplier in the Gource/Three scene metre scale. The repository root is centred/scaled into scene coordinates
-with its XY plane on the walking/floor plane ($z=0$); boundary graphics are drawn at an explicit virtual floor
-height of 0.02\,m. All conversions are centralised in \texttt{xr-coordinates.ts}; no conversion logic is
+with its XY tabletop plane fixed at 1.0\,m above the walking/floor plane and 1.8\,m in front of the player origin;
+boundary graphics are drawn at an explicit virtual floor height of 0.02\,m. All conversions are centralised in \texttt{xr-coordinates.ts}; no conversion logic is
 scattered through renderer layers or locomotion code.
 
 \section{Physical locomotion}
@@ -312,10 +312,10 @@ At $M=1$ the rig base remains fixed and the camera's tracked local position move
 walking forward/back, sideways or vertically moves the camera through the Gource scene in converted coordinates.
 For $M \ne 1$ the rig carries the excess displacement while the camera keeps its unmodified physical local pose,
 so the camera moves $M$ times the tracked displacement without fabricating head movement. Initial calibration
-anchors the reference floor origin and axes directly onto the Gource walking-plane origin
+anchors the reference floor origin and axes directly onto the Gource walking-plane frame
 ($\texttt{baseRigPosition}=(0,0,0)$ for \texttt{local-floor}, or a 1.6\,m virtual floor offset for the
-viewer-relative \texttt{local} fallback), so scene objects keep their 3D positions in the walking plane while
-the user physically walks around them. Explicit Origin/Gource/Top preset selection can re-anchor the player
+viewer-relative \texttt{local} fallback); the repository tabletop is fixed 1.0\,m above that floor and 1.8\,m
+ahead, so scene objects keep their 3D positions in world space while the user physically walks around them. Explicit Origin/Gource/Top preset selection can re-anchor the player
 afterward. Vertical floor support from \texttt{local-floor} preserves real eye height; viewer-relative spaces
 without a floor use the documented 1.6\,m virtual floor offset at the rig base while retaining vertical tracking
 deltas. The rig transform cache is invalidated on every session entry so re-entering with the same pose always

@@ -47,11 +47,11 @@ export const XR_SCREEN_CANVAS_HEIGHT = 1000
 export const XR_SCREEN_ASPECT = XR_SCREEN_CANVAS_HEIGHT / XR_SCREEN_CANVAS_WIDTH
 
 /** Physical size of the upright screen, in metres. */
-export const XR_SCREEN_WIDTH_METRES = 2.2
+export const XR_SCREEN_WIDTH_METRES = 1.25
 export const XR_SCREEN_HEIGHT_METRES = XR_SCREEN_WIDTH_METRES * XR_SCREEN_ASPECT
 
 /** How far in front of the eyes the screen floats, in metres. */
-export const XR_SCREEN_DISTANCE = 0.95
+export const XR_SCREEN_DISTANCE = 1.3
 
 export const XR_SCREEN_VIEWS = ['stage', 'activity', 'authors', 'settings', 'help', 'warnings'] as const
 export type XrScreenView = (typeof XR_SCREEN_VIEWS)[number]

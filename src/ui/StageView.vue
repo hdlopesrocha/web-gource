@@ -265,7 +265,14 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="stage" :class="{ 'recording-active': store.recording.active, 'native-ar': store.ui.androidArActive }">
+  <div
+    class="stage"
+    :class="{
+      'recording-active': store.recording.active,
+      'native-ar': store.ui.androidArActive,
+      'fallback-vr': store.ui.fallbackVrActive,
+    }"
+  >
     <div ref="container" class="viewport" @pointerdown="onViewportPointerDown" @pointerup="onViewportPointerUp">
       <video ref="arVideo" class="ar-feed" :class="{ active: store.ui.arActive }" autoplay muted playsinline aria-hidden="true" />
       <canvas ref="canvas" class="scene" />
@@ -278,6 +285,11 @@ onBeforeUnmount(() => {
         <template v-else-if="store.ui.gyroActive">Head tracking · click to recalibrate</template>
         <template v-else>Gamepad connected</template>
       </div>
+    </div>
+
+    <div v-if="store.ui.fallbackVrActive" class="fallback-vr-hud panel">
+      <button class="btn small danger" type="button" @click="controller.exitFallbackVr()">Exit VR</button>
+      <span class="muted">Stereo VR · gyro head tracking · tap scene to recalibrate</span>
     </div>
 
     <div class="top-stack">
@@ -528,6 +540,28 @@ onBeforeUnmount(() => {
 
 .stage.native-ar .vignette {
   background: none;
+}
+
+/* Fallback stereo VR: keep the split-screen scene unobstructed by desktop UI. */
+.stage.fallback-vr > *:not(.viewport):not(.fallback-vr-hud) {
+  display: none !important;
+}
+
+.stage.fallback-vr .controls-hint {
+  display: none;
+}
+
+.fallback-vr-hud {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 8;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  font-size: 12px;
 }
 
 .viewport {

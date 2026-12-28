@@ -7,10 +7,10 @@ import {
   XR_CAMERA_FAR,
   XR_CAMERA_NEAR,
   XR_OPTIONAL_FEATURES,
+  XR_PLAYER_STANDOFF,
   XR_REQUIRED_FEATURES,
   XR_TABLE_HEIGHT,
   XR_TO_GOURCE_ROTATION,
-  XR_VIEW_BACK,
   XR_VIEW_DEFAULT_HEIGHT,
   XrSession,
   isArSupported,
@@ -336,9 +336,9 @@ describe('XrSession lifecycle and reference spaces', () => {
     expect(framing.rig.parent).toBe(framing.scene)
     expect(framing.root.scale.x).toBeCloseTo(scale, 6)
     expect(framing.root.position.x).toBeCloseTo(-10 * scale, 6)
-    expect(framing.root.position.y).toBeCloseTo(5 * scale, 6)
-    expect(framing.root.position.z).toBeCloseTo(0, 6)
-    expect(XR_TABLE_HEIGHT).toBe(0)
+    expect(framing.root.position.y).toBeCloseTo(5 * scale + XR_PLAYER_STANDOFF, 6)
+    expect(framing.root.position.z).toBeCloseTo(XR_TABLE_HEIGHT, 6)
+    expect(XR_TABLE_HEIGHT).toBe(1)
     expect(framing.camera.near).toBe(XR_CAMERA_NEAR)
     expect(framing.camera.far).toBe(XR_CAMERA_FAR)
   })
@@ -696,8 +696,8 @@ describe('native 6DoF tracking and physical locomotion', () => {
     const cameraAfter = cameraWorld(framing.camera, framing.rig, walked)
     expect(cameraAfter.position.x - cameraBefore.position.x).toBeCloseTo(1.2, 5)
     expect(cameraAfter.position.y - cameraBefore.position.y).toBeCloseTo(2.5, 5)
-    // The repository root stays on the floor/walking plane (z = 0).
-    expect(framing.root.position.z).toBeCloseTo(0, 6)
+    // The repository plane stays fixed parallel to the walking plane at table height.
+    expect(framing.root.position.z).toBeCloseTo(XR_TABLE_HEIGHT, 6)
   })
 
   it('applies movement scale and sensitivity and rebases continuously', async () => {
@@ -762,7 +762,7 @@ describe('native 6DoF tracking and physical locomotion', () => {
     expect(controller.recenterView()).toBe(true)
     const recentered = cameraWorld(framing.camera, framing.rig, next)
     expect(start.position.y).toBeCloseTo(0, 4)
-    expect(recentered.position.y).toBeCloseTo(-XR_VIEW_BACK, 4)
+    expect(recentered.position.y).toBeCloseTo(0, 4)
     expect(recentered.position.x).toBeCloseTo(0, 4)
     expect(recentered.position.z).toBeCloseTo(1.5, 4)
     expect(controller.locomotion.originPosition.distanceTo(next.transform.position as unknown as THREE.Vector3)).toBeLessThan(1e-6)

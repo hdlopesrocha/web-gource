@@ -192,12 +192,14 @@ export const XR_TABLE_SIZE = 1.5
 /**
  * Repository plane height above the virtual player floor, in metres.
  *
- * Kept at the floor plane so the 3D layout lies in the same walking plane as
- * the user; physical positions map directly into the XR reference space.
+ * The tabletop plane is parallel to the walking floor and fixed in the world.
+ * It sits at roughly table height (1 m) in front of the player so the 3D layout
+ * is visible in a normal forward-facing VR/AR view without having to look
+ * straight down at the floor.
  */
-export const XR_TABLE_HEIGHT = 0
+export const XR_TABLE_HEIGHT = 1.0
 /** Player starting floor distance in front of the tabletop centre, in metres. */
-export const XR_PLAYER_STANDOFF = XR_TABLE_SIZE * 0.8
+export const XR_PLAYER_STANDOFF = XR_TABLE_SIZE * 1.2
 /** Fallback virtual eye height for viewer-relative spaces without a floor. */
 export const XR_VIEWER_EYE_HEIGHT = 1.6
 /** Clipping planes used while presenting; restored on exit. */
@@ -804,7 +806,7 @@ export class XrSession {
     framing.root.scale.setScalar(scale)
     framing.root.position.set(
       -center.x * scale,
-      -center.y * scale,
+      -center.y * scale + XR_PLAYER_STANDOFF,
       -cz * scale + XR_TABLE_HEIGHT,
     )
     framing.root.updateMatrixWorld(true)
@@ -1020,13 +1022,13 @@ export class XrSession {
   }
 
   private placeForView(view: XrCameraView, pose: XrPose): { camera: THREE.Vector3; target: THREE.Vector3 } {
-    const center = this.scratchTarget.set(0, 0, XR_TABLE_HEIGHT)
+    const center = this.scratchTarget.set(0, XR_PLAYER_STANDOFF, XR_TABLE_HEIGHT)
     const camera = new THREE.Vector3()
     const eyeZ = this.referenceFloorOffset() + pose.position.y
     if (view === 'origin') {
-      // Stand on the walking-plane origin and look along the layout's +Y axis.
+      // Stand on the walking-plane origin and look toward the tabletop ahead.
       camera.set(0, 0, eyeZ)
-      return { camera, target: new THREE.Vector3(0, 1, eyeZ) }
+      return { camera, target: center.clone() }
     } else if (view === 'top') {
       const height = clampXrViewHeight(this.viewHeight())
       camera.set(center.x, center.y - 0.05, this.referenceFloorOffset() + pose.position.y + height)

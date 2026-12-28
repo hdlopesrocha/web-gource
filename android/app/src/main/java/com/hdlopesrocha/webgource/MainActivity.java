@@ -228,8 +228,9 @@ public class MainActivity extends Activity implements SensorEventListener {
     @Override
     protected void onPause() {
         unregisterOrientation();
-        pendingNativeArStart = false;
-        if (nativeAr != null) nativeAr.stop();
+        // Keep a pending permission/install flow alive: some devices pause the
+        // activity while the system permission dialog is shown.
+        if (!pendingNativeArStart && nativeAr != null) nativeAr.stop();
         if (webView != null) {
             webView.onPause();
             webView.pauseTimers();

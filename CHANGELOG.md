@@ -11,6 +11,18 @@ matching `## [version]` section by the GitHub Release workflow.
 Changes queued for the next release go here. Add the new version section with its
 release date when preparing a release.
 
+## [1.0.6] - 2026-12-28
+
+### Fixed
+
+- XR/VR/AR visibility and framing: the repository plane is now a visible tabletop
+  plane parallel to the walking floor at 1.0 m height, fixed 1.8 m ahead of the
+  initial walking-plane origin, instead of lying out of view at floor level
+  beneath the user. The in-scene XR dashboard was reduced in size/distance so it
+  no longer fills the entire view, fallback stereo VR hides the desktop DOM
+  overlays and shows a minimal Exit/recalibrate HUD, and native ARCore keeps a
+  pending camera-permission flow alive across activity pauses.
+
 ## [1.0.5] - 2026-12-28
 
 ### Fixed

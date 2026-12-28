@@ -583,17 +583,19 @@ cameraWorldQ  = rigQuaternion · viewerQuaternionXR
 All conversion lives in `src/render/xr-coordinates.ts` with unit tests covering axes, handedness, positions,
 full quaternions (look left/right, up/down, roll) and scaled/yawed displacements. The player rig is a parent
 group; the headset camera remains a child with its tracked local pose untouched. The repository root is scaled
-to fit a 1.5 m-wide layout whose XY plane is centred at the **walking-plane origin (z = 0 = floor)**, with no
-table-height or forward offset. The initial calibration maps the WebXR reference origin and axes directly onto
-that plane (`X → X`, `-Z → +Y`, `Y → +Z`), so object positions remain fixed in the real floor plane at their 3D
-coordinates while the user walks around them. The **Origin** preset stands at this walking-plane origin;
-**Gource** and **Top** presets reposition the player anchor only when explicitly selected.
+to fit a 1.5 m-wide tabletop plane anchored in the **walking-plane/floor reference frame**: its horizontal XY
+plane is parallel to the floor, fixed at table height (1.0 m) and placed 1.8 m in front of the initial walking-plane
+origin (`X → X`, `-Z → +Y`, `Y → +Z`). Object positions therefore remain fixed in world space while the user walks
+around them, and the layout is visible in a normal forward-facing VR/AR view instead of being out of view at floor
+level. The **Origin** preset stands at this walking-plane origin facing the tabletop; **Gource** and **Top**
+presets reposition the player anchor only when explicitly selected.
 
 #### Physical locomotion, calibration and movement scale
 
 * On the first valid pose the locomotion system stores the **calibration origin** (position + orientation) and
   anchors the reference-space floor origin directly at the Gource walking-plane origin (default **Origin** view),
-  so the 3D layout's positions coincide with the plane the user walks on. The headset camera keeps the
+  with the repository tabletop fixed 1.0 m above the floor and 1.8 m ahead so it is visible and world-anchored.
+  The headset camera keeps the
   platform's real local pose; Gource moves/rotates only the separate **player rig**. Re-entering a session
   invalidates the cached rig transform so identical starting poses are always applied to the fresh rig.
 * At the default **1:1** scale (sensitivity 1×, scale 1×), physically walking forward/back, sideways or

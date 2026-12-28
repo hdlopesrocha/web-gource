@@ -8,6 +8,8 @@ import { nextPlaybackSpeed } from './speeds'
 import { SceneRenderer, type RendererSettings } from '../render/renderer'
 import {
   XrSession,
+  XR_PLAYER_STANDOFF,
+  XR_TABLE_HEIGHT,
   XR_TABLE_SIZE,
   XR_TO_GOURCE_ROTATION,
   type XrCameraView,
@@ -753,7 +755,11 @@ export class Engine {
     const cz = bounds.center.z ?? 0
     root.quaternion.identity()
     root.scale.setScalar(scale)
-    root.position.set(-bounds.center.x * scale, -bounds.center.y * scale, -cz * scale)
+    root.position.set(
+      -bounds.center.x * scale,
+      -bounds.center.y * scale + XR_PLAYER_STANDOFF,
+      -cz * scale + XR_TABLE_HEIGHT,
+    )
     root.updateMatrixWorld(true)
 
     if (this.xrRig.parent !== this.renderer.scene) this.renderer.scene.add(this.xrRig)
@@ -765,7 +771,8 @@ export class Engine {
     camera.near = 0.05
     camera.far = 500
     camera.up.set(0, 0, 1)
-    camera.position.set(0, 1.5, 0)
+    // Local identity before the first pose arrives; the rig puts the eye at 1.5 m.
+    camera.position.set(0, 0, 0)
     camera.quaternion.identity()
     camera.scale.set(1, 1, 1)
     camera.updateMatrixWorld(true)
