@@ -11,6 +11,14 @@ matching `## [version]` section by the GitHub Release workflow.
 Changes queued for the next release go here. Add the new version section with its
 release date when preparing a release.
 
+## [1.0.5] - 2026-12-28
+
+### Fixed
+
+- Clicking an active fallback VR/AR button now exits that mode instead of
+  immediately restarting it (stereo VR, native ARCore AR and the AR camera
+  overlay all toggle off cleanly from the toolbar and in-scene controls).
+
 ## [1.0.4] - 2026-12-28
 
 ### Fixed

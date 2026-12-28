@@ -1073,6 +1073,15 @@ export class VisualizerController {
       store.ui.xrError = `Load a repository first: the ${label} view needs the running scene.`
       return
     }
+    // Clicking the already-active fallback mode exits it instead of restarting.
+    if (mode === 'vr' && store.ui.fallbackVrActive) {
+      this.exitFallbackVr()
+      return
+    }
+    if (mode === 'ar' && store.ui.arActive && !store.ui.xrActive) {
+      this.stopAr()
+      return
+    }
     // Only one immersive/fallback display mode can own the scene at a time.
     this.stopAr()
     if (store.ui.fallbackVrActive) {
