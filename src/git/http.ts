@@ -142,6 +142,8 @@ export async function requestJson<T>(url: string, options: HttpRequestOptions = 
         },
         body: options.body,
         signal: options.signal,
+        // Revalidation retries must bypass a potentially truncated cached body.
+        cache: attempt === 0 ? 'default' : 'reload',
       })
     } catch (error) {
       if (isAbortError(error)) throw new GitError('aborted', 'Request aborted', { status: 0, cause: error })
@@ -172,6 +174,18 @@ export async function requestJson<T>(url: string, options: HttpRequestOptions = 
       try {
         data = (await response.json()) as T
       } catch (error) {
+        if (isAbortError(error) || options.signal?.aborted) {
+          throw new GitError('aborted', 'Request aborted', { status: 0, cause: error })
+        }
+        // A 2xx response can still be truncated by a dropped connection, a
+        // proxy, or a corrupted browser cache entry. Treat a malformed body as
+        // transient and retry instead of failing a long history load.
+        if (attempt < retries) {
+          lastError = error
+          attempt += 1
+          await sleep(baseDelay * 2 ** (attempt - 1), options.signal)
+          continue
+        }
         throw new GitError('unknown', `Malformed JSON response from ${url}.`, { status: response.status, cause: error })
       }
       return { status: response.status, data, url, rateLimit, headers: response.headers }

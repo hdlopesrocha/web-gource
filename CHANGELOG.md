@@ -11,6 +11,16 @@ matching `## [version]` section by the GitHub Release workflow.
 Changes queued for the next release go here. Add the new version section with its
 release date when preparing a release.
 
+## [1.0.2] - 2026-12-28
+
+### Fixed
+
+- Retry HTTP responses whose 2xx body is truncated or malformed JSON (for
+  example a dropped connection on a deep commit-list page) using the normal
+  backoff budget, and bypass potentially corrupt cached bodies with
+  `cache: 'reload'` on retries. Aborts while reading a response body are now
+  reported as cancellations instead of malformed JSON errors.
+
 ## [1.0.1] - 2026-12-28
 
 ### Fixed

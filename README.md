@@ -965,7 +965,7 @@ Export uses `MediaRecorder` with `HTMLCanvasElement.captureStream()` — everyth
 
 ## Testing
 
-`npm test` runs 560 tests with mocked provider payloads — no network access:
+`npm test` runs 563 tests with mocked provider payloads — no network access:
 
 * URL parsing (bare input, SCP syntax, `.git`, UI routes, nested GitLab groups, Enterprise hosts);
 * GitHub provider: pagination, cache reuse, rename/delete/copy mapping, 300-file truncation,
@@ -1034,6 +1034,8 @@ Export uses `MediaRecorder` with `HTMLCanvasElement.captureStream()` — everyth
 * controller end-to-end flows with a mocked API: loading, filters, SHA/date jumps, cancellation,
   WebGL-unavailable degradation;
 * component smoke tests (jsdom) for the landing view, playback bar, stage, panels and help overlay;
+* HTTP client regression tests for retrying truncated/malformed JSON responses (`cache: 'reload'` on retry),
+  aborting during body reads and exhausting the retry budget;
 * Android integration: native bridge detection/device info, orientation subscription and quaternion-to-camera
   conversion (including screen roll), clipboard/fullscreen forwarding, chunked blob download streaming/abort/fallback,
   plus Android JVM tests for trusted-origin, filename/MIME sanitisation, rotation mapping and file-chooser MIME

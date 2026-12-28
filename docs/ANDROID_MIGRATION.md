@@ -130,7 +130,7 @@ builds or selects the signed APK, verifies it with `apksigner`/`aapt`, and publi
 
 ## Verification performed in this implementation
 
-- `npm test` — full web suite (39 test files, 560 tests, including new `tests/android.test.ts` bridging, download streaming, orientation and hardware Back tests).
+- `npm test` — full web suite (40 test files, 563 tests, including `tests/android.test.ts` bridging, download streaming, orientation and hardware Back tests plus `tests/http.test.ts` malformed-JSON retry/abort coverage).
 - `npm run typecheck` — TypeScript/Vue checks.
 - `npm run build` — production web bundle.
 - `cd android && ./gradlew :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease :app:lintDebug -PskipWebBuild`
