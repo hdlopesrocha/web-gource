@@ -32,6 +32,10 @@ export function handleAndroidBack(): boolean {
     else controller.toggleVr()
     return true
   }
+  if (store.ui.fallbackVrActive) {
+    controller.exitFallbackVr()
+    return true
+  }
   if (store.view === 'stage') {
     controller.backToLanding()
     return true

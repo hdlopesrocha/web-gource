@@ -456,20 +456,38 @@ onMounted(() => {
             class="btn small"
             :class="{ active: store.ui.arActive }"
             type="button"
-            :disabled="!store.ui.arSupported"
             @click="controller.toggleAr()"
           >
-            {{ store.ui.arActive ? 'Exit AR mode' : 'Enter AR mode' }}
+            {{
+              store.ui.arActive
+                ? store.ui.androidArActive
+                  ? 'Exit native AR'
+                  : 'Exit AR mode'
+                : store.ui.nativeArSupported
+                  ? 'Enter native AR (ARCore)'
+                  : 'Enter AR mode'
+            }}
           </button>
           <p v-if="!store.ui.arSupported" class="faint hint">Camera capture is not available in this browser.</p>
           <p v-if="store.ui.arError" class="faint note warn">{{ store.ui.arError }}</p>
         </section>
         <section class="group">
           <h3>WebXR 6DoF tracking &amp; locomotion</h3>
-          <p v-if="!webxrAvailable" class="faint note">
-            WebXR is not available in this browser or device. The normal mouse, touch, keyboard, gamepad and gyroscope
-            controls keep working; an immersive VR/AR browser and an HTTPS origin are required for tracked sessions.
-          </p>
+          <div v-if="!webxrAvailable" class="faint note">
+            <p>
+              WebXR is not available in this browser or device (Android WebView does not expose WebXR). Fallback modes
+              are enabled: gyroscope-tracked side-by-side stereo VR, and native Android ARCore / camera AR when available.
+            </p>
+            <div class="mode-row">
+              <button class="btn small" :class="{ active: store.ui.fallbackVrActive }" type="button" @click="controller.toggleVr()">
+                {{ store.ui.fallbackVrActive ? 'Exit stereo VR' : 'Enter VR (stereo fallback)' }}
+              </button>
+              <button class="btn small" :class="{ active: store.ui.arActive }" type="button" @click="controller.toggleAr()">
+                {{ store.ui.arActive ? 'Exit AR' : store.ui.nativeArSupported ? 'Enter AR (ARCore)' : 'Enter AR (camera)' }}
+              </button>
+            </div>
+            <p v-if="store.ui.xrError" class="note warn">{{ store.ui.xrError }}</p>
+          </div>
           <template v-else>
             <p class="faint note">
               Tracking status: <strong>{{ xrTrackingLabel }}</strong>

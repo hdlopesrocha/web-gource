@@ -29,6 +29,7 @@ import android.util.Base64;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.Surface;
+import android.view.TextureView;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
@@ -92,11 +93,31 @@ public class MainActivity extends Activity implements SensorEventListener {
     private static final String START_URL = WebAssets.START_URL;
     private static final int REQ_MEDIA = 4202;
     private static final int REQ_FILE_CHOOSER = 4203;
+    private static final int REQ_NATIVE_AR_CAMERA = 4204;
     private static final long ORIENTATION_MIN_INTERVAL_NS = 12_000_000L;
 
     private FrameLayout root;
+    private TextureView arPreview;
     private WebView webView;
     private View loadingView;
+    private NativeArController nativeAr;
+    private boolean pendingNativeArStart = false;
+    private volatile String latestNativeArPoseJs;
+    private final Object nativeArPoseLock = new Object();
+    private boolean nativeArPosePostScheduled = false;
+    private final Runnable nativeArPoseSender = new Runnable() {
+        @Override
+        public void run() {
+            String js;
+            synchronized (nativeArPoseLock) {
+                nativeArPosePostScheduled = false;
+                js = latestNativeArPoseJs;
+                latestNativeArPoseJs = null;
+            }
+            if (js == null || webView == null) return;
+            webView.evaluateJavascript(js, null);
+        }
+    };
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private volatile boolean pageReady = false;
     private volatile boolean fullscreenHidden = true;
@@ -137,10 +158,38 @@ public class MainActivity extends Activity implements SensorEventListener {
         root.setLayoutParams(new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
+        arPreview = new TextureView(this);
+        arPreview.setVisibility(View.GONE);
+        root.addView(arPreview, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
         webView = new WebView(this);
         configureWebView();
         root.addView(webView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        nativeAr = new NativeArController(this, arPreview, new NativeArController.Listener() {
+            @Override
+            public void onArStarted() {
+                sendNativeArEvent("started", "");
+            }
+
+            @Override
+            public void onArStopped() {
+                sendNativeArEvent("stopped", "");
+            }
+
+            @Override
+            public void onArError(String message) {
+                pendingNativeArStart = false;
+                sendNativeArEvent("error", message == null ? "Native AR failed." : message);
+            }
+
+            @Override
+            public void onArPose(float[] viewMatrix, float[] projectionMatrix, float floorY, String tracking) {
+                queueNativeArPose(viewMatrix, projectionMatrix, floorY, tracking);
+            }
+        });
 
         loadingView = buildLoadingView();
         root.addView(loadingView, new FrameLayout.LayoutParams(
@@ -179,6 +228,8 @@ public class MainActivity extends Activity implements SensorEventListener {
     @Override
     protected void onPause() {
         unregisterOrientation();
+        pendingNativeArStart = false;
+        if (nativeAr != null) nativeAr.stop();
         if (webView != null) {
             webView.onPause();
             webView.pauseTimers();
@@ -189,6 +240,7 @@ public class MainActivity extends Activity implements SensorEventListener {
     @Override
     protected void onDestroy() {
         unregisterOrientation();
+        if (nativeAr != null) nativeAr.destroy();
         abortNativeDownload();
         if (pendingPermissionRequest != null) {
             try {
@@ -279,7 +331,7 @@ public class MainActivity extends Activity implements SensorEventListener {
             s.setUserAgentString(ua + " WebGourceAndroid/1.0");
         }
 
-        webView.setBackgroundColor(Color.parseColor("#04060C"));
+        webView.setBackgroundColor(Color.TRANSPARENT);
         webView.setOverScrollMode(View.OVER_SCROLL_NEVER);
         webView.setVerticalScrollBarEnabled(false);
         webView.setHorizontalScrollBarEnabled(false);
@@ -522,6 +574,16 @@ public class MainActivity extends Activity implements SensorEventListener {
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_NATIVE_AR_CAMERA) {
+            boolean granted = grantResults.length > 0
+                    && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            if (pendingNativeArStart) {
+                pendingNativeArStart = false;
+                if (granted) requestNativeArStart();
+                else sendNativeArEvent("error", "Camera permission is required for AR.");
+            }
+            return;
+        }
         if (requestCode != REQ_MEDIA) return;
         PermissionRequest request = pendingPermissionRequest;
         pendingPermissionRequest = null;
@@ -815,10 +877,98 @@ public class MainActivity extends Activity implements SensorEventListener {
     }
 
     // ---------------------------------------------------------------------
+    // Native ARCore fallback (Android WebView has no WebXR)
+    // ---------------------------------------------------------------------
+
+    private void sendNativeArEvent(final String state, final String message) {
+        final String js = "window.__webGourceNativeArEvent&&window.__webGourceNativeArEvent("
+                + JSONObject.quote(state) + "," + JSONObject.quote(message == null ? "" : message) + ")";
+        mainHandler.post(() -> {
+            WebView view = webView;
+            if (view != null) view.evaluateJavascript(js, null);
+        });
+    }
+
+    private void queueNativeArPose(float[] viewMatrix, float[] projectionMatrix, float floorY, String tracking) {
+        StringBuilder sb = new StringBuilder(900);
+        sb.append("window.__webGourceNativeArPose&&window.__webGourceNativeArPose(");
+        appendMatrixArray(sb, viewMatrix);
+        sb.append(',');
+        appendMatrixArray(sb, projectionMatrix);
+        sb.append(',').append(floorY).append(",\"")
+                .append(tracking == null ? "TRACKING" : tracking).append("\")");
+        synchronized (nativeArPoseLock) {
+            latestNativeArPoseJs = sb.toString();
+            if (!nativeArPosePostScheduled) {
+                nativeArPosePostScheduled = true;
+                mainHandler.post(nativeArPoseSender);
+            }
+        }
+    }
+
+    private static void appendMatrixArray(StringBuilder sb, float[] values) {
+        sb.append('[');
+        for (int i = 0; i < 16; i++) {
+            if (i > 0) sb.append(',');
+            sb.append(values[i]);
+        }
+        sb.append(']');
+    }
+
+    private void requestNativeArStart() {
+        if (nativeAr == null) return;
+        if (!hasCameraFeature()) {
+            sendNativeArEvent("error", "This device has no camera.");
+            return;
+        }
+        if (!hasPermission(Manifest.permission.CAMERA)) {
+            pendingNativeArStart = true;
+            requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_NATIVE_AR_CAMERA);
+            return;
+        }
+        String result = nativeAr.start();
+        if (result != null && result.startsWith("error:")) {
+            sendNativeArEvent("error", result.substring(6));
+        }
+    }
+
+    private boolean hasCameraFeature() {
+        return getPackageManager().hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY);
+    }
+
+    // ---------------------------------------------------------------------
     // JS bridge (window.WebGourceAndroid)
     // ---------------------------------------------------------------------
 
     private final class Bridge {
+        @JavascriptInterface
+        public boolean isNativeArSupported() {
+            return hasCameraFeature();
+        }
+
+        @JavascriptInterface
+        public String startNativeAr() {
+            if (!hasCameraFeature()) return "error:This device has no camera.";
+            final boolean hasPermission = hasPermission(Manifest.permission.CAMERA);
+            runOnUiThread(() -> {
+                if (hasPermission) {
+                    requestNativeArStart();
+                } else {
+                    pendingNativeArStart = true;
+                    requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_NATIVE_AR_CAMERA);
+                }
+            });
+            return hasPermission ? "starting" : "permission";
+        }
+
+        @JavascriptInterface
+        public void stopNativeAr() {
+            pendingNativeArStart = false;
+            runOnUiThread(() -> {
+                if (nativeAr != null) nativeAr.stop();
+            });
+        }
+
         @JavascriptInterface
         public void setOrientationEnabled(final boolean enabled) {
             runOnUiThread(() -> setOrientationEnabledInternal(enabled));

@@ -27,6 +27,9 @@ export interface WebGourceAndroidBridge {
   finishDownload?(): string
   abortDownload?(): void
   haptic?(): void
+  isNativeArSupported?(): boolean
+  startNativeAr?(): string
+  stopNativeAr?(): void
 }
 
 export interface AndroidDeviceInfo {
@@ -49,7 +52,7 @@ export const ANDROID_APK_URL =
   `${ANDROID_RELEASES_URL}/latest/download/WebGource-latest.apk`
 export const ANDROID_APP_VERSION: string =
   typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.0.0'
-export const ANDROID_APK_SIZE = '~0.3 MB'
+export const ANDROID_APK_SIZE = '~1.1 MB'
 
 declare global {
   interface Window {
@@ -62,6 +65,13 @@ declare global {
       screenAngleDegrees?: number,
     ) => void
     __webGourceHandleBack?: () => boolean
+    __webGourceNativeArEvent?: (state: string, message?: string) => void
+    __webGourceNativeArPose?: (
+      viewMatrix: number[],
+      projectionMatrix: number[],
+      floorY: number,
+      tracking?: string,
+    ) => void
   }
 }
 
@@ -179,12 +189,108 @@ export function subscribeAndroidOrientation(listener: AndroidOrientationListener
   }
 }
 
+/* -------------------------------------------------------------------------- *
+ * Native ARCore fallback (Android WebView has no WebXR)
+ * -------------------------------------------------------------------------- */
+
+export interface NativeArEvent {
+  state: 'started' | 'stopped' | 'error' | string
+  message?: string
+}
+
+export interface NativeArPose {
+  viewMatrix: number[]
+  projectionMatrix: number[]
+  floorY: number
+  tracking: string
+}
+
+type NativeArEventListener = (event: NativeArEvent) => void
+type NativeArPoseListener = (pose: NativeArPose) => void
+const nativeArEventListeners = new Set<NativeArEventListener>()
+const nativeArPoseListeners = new Set<NativeArPoseListener>()
+let nativeArCallbacksInstalled = false
+
+function validMatrix(values: unknown): values is number[] {
+  return (
+    Array.isArray(values) &&
+    values.length >= 16 &&
+    values.slice(0, 16).every((value) => typeof value === 'number' && Number.isFinite(value))
+  )
+}
+
+function installNativeArCallbacks(): void {
+  if (nativeArCallbacksInstalled || typeof window === 'undefined') return
+  nativeArCallbacksInstalled = true
+  window.__webGourceNativeArEvent = (state, message) => {
+    const event: NativeArEvent = {
+      state: typeof state === 'string' ? state : 'error',
+      message: typeof message === 'string' && message.length > 0 ? message : undefined,
+    }
+    for (const listener of [...nativeArEventListeners]) listener(event)
+  }
+  window.__webGourceNativeArPose = (viewMatrix, projectionMatrix, floorY, tracking) => {
+    if (!validMatrix(viewMatrix) || !validMatrix(projectionMatrix)) return
+    const floor = Number(floorY)
+    if (!Number.isFinite(floor)) return
+    const pose: NativeArPose = {
+      viewMatrix: viewMatrix.slice(0, 16),
+      projectionMatrix: projectionMatrix.slice(0, 16),
+      floorY: floor,
+      tracking: typeof tracking === 'string' ? tracking : 'TRACKING',
+    }
+    for (const listener of [...nativeArPoseListeners]) listener(pose)
+  }
+}
+
+export function hasNativeArBridge(): boolean {
+  const bridge = androidBridge()
+  return Boolean(
+    bridge &&
+      (typeof bridge.startNativeAr === 'function' || typeof bridge.stopNativeAr === 'function'),
+  )
+}
+
+export function isNativeArSupported(): boolean {
+  if (!hasNativeArBridge()) return false
+  return androidCall('isNativeArSupported') === true
+}
+
+/** Ask the Android shell to start ARCore tracking; returns starting/permission/error text. */
+export function startNativeArBridge(): string {
+  if (!hasNativeArBridge()) return 'error:Native AR is not available'
+  const result = androidCall('startNativeAr')
+  return typeof result === 'string' ? result : 'starting'
+}
+
+export function stopNativeArBridge(): void {
+  if (!hasNativeArBridge()) return
+  androidCall('stopNativeAr')
+}
+
+export function subscribeNativeArEvents(listener: NativeArEventListener): () => void {
+  installNativeArCallbacks()
+  nativeArEventListeners.add(listener)
+  return () => nativeArEventListeners.delete(listener)
+}
+
+export function subscribeNativeArPose(listener: NativeArPoseListener): () => void {
+  installNativeArCallbacks()
+  nativeArPoseListeners.add(listener)
+  return () => nativeArPoseListeners.delete(listener)
+}
+
 /** Forget cached device info and installed callbacks (tests/diagnostics). */
 export function resetAndroidBridgeForTest(): void {
   orientationListeners.clear()
+  nativeArEventListeners.clear()
+  nativeArPoseListeners.clear()
   cachedDeviceInfo = null
   callbacksInstalled = false
+  nativeArCallbacksInstalled = false
   if (typeof window !== 'undefined') {
     window.__webGourceNativeOrientation = undefined
+    window.__webGourceNativeArEvent = undefined
+    window.__webGourceNativeArPose = undefined
   }
 }

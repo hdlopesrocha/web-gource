@@ -23,6 +23,15 @@ import {
   clampXrMovementSensitivity,
 } from '../render/xr-locomotion'
 import { PageArCamera, describeArError, isPageArSupported } from '../render/ar'
+import {
+  hasNativeArBridge,
+  isNativeArSupported,
+  startNativeArBridge,
+  stopNativeArBridge,
+  subscribeNativeArEvents,
+  subscribeNativeArPose,
+  type NativeArEvent,
+} from '../platform/android'
 import { buildSchedule, type ScheduleOptions } from '../timeline/schedule'
 import { Engine, type EngineOptions, type HudState, type XrEngineCommand } from './engine'
 import {
@@ -105,6 +114,8 @@ export class VisualizerController {
   /** Last finished export/recording blobs (passed to Android native downloads). */
   private lastExportBlob: Blob | null = null
   private lastRecordingBlob: Blob | null = null
+  /** True while native ARCore startup waits for permission/session callbacks. */
+  private nativeArStarting = false
 
   constructor() {
     this.musicPlayer.setClock(() => {
@@ -115,6 +126,12 @@ export class VisualizerController {
         duration: engine.duration,
         speed: engine.currentSpeed,
         playing: engine.isPlaying,
+      }
+    })
+    subscribeNativeArEvents((event) => this.onNativeArEvent(event))
+    subscribeNativeArPose((pose) => {
+      if (store.ui.androidArActive) {
+        this.engine?.updateNativeArPose(pose.viewMatrix, pose.projectionMatrix, pose.floorY, pose.tracking)
       }
     })
   }
@@ -900,7 +917,7 @@ export class VisualizerController {
    * `store.ui.arError`, leaving the normal view untouched.
    */
   async toggleAr(): Promise<void> {
-    if (store.ui.arActive) {
+    if (store.ui.arActive || this.nativeArStarting) {
       this.stopAr()
       return
     }
@@ -908,16 +925,41 @@ export class VisualizerController {
       store.ui.arError = 'Load a repository first: AR mode needs the running scene.'
       return
     }
-    store.ui.arSupported = isPageArSupported()
-    if (!store.ui.arSupported) {
-      store.ui.arError = 'AR mode needs a camera, and this browser does not expose camera capture.'
-      return
-    }
-    // A WebXR session owns the display; leave it before using the page camera.
+    // A WebXR session owns the display; leave it before using AR.
     if (store.ui.xrActive) {
       this.stopAr()
       this.stopXrSessionForAr()
     }
+    if (store.ui.fallbackVrActive) {
+      this.engine.exitFallbackVr()
+      store.ui.fallbackVrActive = false
+    }
+    store.ui.arError = null
+    store.ui.arSupported = isPageArSupported() || store.ui.nativeArSupported
+    const nativeArAvailable =
+      store.ui.nativeArSupported || isNativeArSupported()
+    if (nativeArAvailable && hasNativeArBridge()) {
+      this.nativeArStarting = true
+      const result = startNativeArBridge()
+      if (result === 'starting' || result === 'permission') return
+      this.nativeArStarting = false
+      const message = result.startsWith('error:')
+        ? result.slice(6)
+        : 'Native AR could not start.'
+      store.ui.arError = message
+      if (isPageArSupported()) await this.startPageArCamera()
+      return
+    }
+    if (!isPageArSupported()) {
+      store.ui.arError = 'AR mode needs a camera, and this browser does not expose camera capture.'
+      return
+    }
+    await this.startPageArCamera()
+  }
+
+  /** Start the ordinary getImageMedia camera overlay behind the transparent scene. */
+  private async startPageArCamera(): Promise<void> {
+    if (!this.engine) return
     const requestId = ++this.arRequestId
     store.ui.arError = null
     try {
@@ -945,16 +987,56 @@ export class VisualizerController {
     }
   }
 
-  /** Leave page AR and release the camera. */
+  /** Handle native Android ARCore state callbacks. */
+  private onNativeArEvent(event: NativeArEvent): void {
+    if (event.state === 'started') {
+      this.nativeArStarting = false
+      const engine = this.engine
+      if (!engine) {
+        stopNativeArBridge()
+        return
+      }
+      store.ui.arError = null
+      store.ui.androidArActive = true
+      store.ui.arActive = true
+      engine.enterNativeAr()
+    } else if (event.state === 'stopped') {
+      this.nativeArStarting = false
+      this.engine?.exitNativeAr()
+      store.ui.androidArActive = false
+      store.ui.arActive = false
+    } else if (event.state === 'error') {
+      this.nativeArStarting = false
+      this.engine?.exitNativeAr()
+      store.ui.androidArActive = false
+      store.ui.arActive = false
+      const message = event.message || 'Native AR failed.'
+      store.ui.arError = message
+      // Fall back to the camera overlay if WebView camera capture is available.
+      if (store.view === 'stage' && this.engine && isPageArSupported()) {
+        void this.startPageArCamera()
+      }
+    }
+  }
+
+  /** Leave AR (native ARCore or page camera overlay) and release the camera. */
   stopAr(): void {
     this.arRequestId += 1
+    const nativeWasActive = store.ui.androidArActive || this.nativeArStarting
+    if (nativeWasActive) {
+      this.nativeArStarting = false
+      stopNativeArBridge()
+      this.engine?.exitNativeAr()
+      store.ui.androidArActive = false
+      store.ui.arActive = false
+    }
     const wasActive = store.ui.arActive || this.pageAr.running
     this.pageAr.stop()
-    if (wasActive) {
+    if (wasActive || nativeWasActive) {
       store.ui.arActive = false
       this.engine?.setPageAr(false)
     }
-    if (wasActive) store.ui.arError = null
+    if (wasActive || nativeWasActive) store.ui.arError = null
   }
 
   private stopXrSessionForAr(): void {
@@ -986,15 +1068,69 @@ export class VisualizerController {
   }
 
   private toggleXrMode(mode: XrMode): void {
+    const label = mode === 'ar' ? 'AR' : 'VR'
     if (!this.engine) {
-      const label = mode === 'ar' ? 'AR' : 'VR'
       store.ui.xrError = `Load a repository first: the ${label} view needs the running scene.`
       return
     }
-    // The page camera and an immersive session cannot both drive the display.
+    // Only one immersive/fallback display mode can own the scene at a time.
     this.stopAr()
-    if (mode === 'ar') void this.engine.toggleXrAr()
-    else void this.engine.toggleVr()
+    if (store.ui.fallbackVrActive) {
+      this.engine.exitFallbackVr()
+      store.ui.fallbackVrActive = false
+    }
+    const engine = this.engine
+    if (store.ui.xrActive) {
+      const targetSupportsWebXr = mode === 'ar' ? store.ui.xrArSupported : store.ui.xrSupported
+      if (targetSupportsWebXr) {
+        if (mode === 'ar') void engine.toggleXrAr()
+        else void engine.toggleVr()
+        return
+      }
+      const activeMode = store.ui.xrMode ?? (mode === 'ar' ? 'vr' : 'ar')
+      void engine.toggleXr(activeMode).then(() => {
+        if (mode === 'ar') void this.toggleAr()
+        else void this.toggleFallbackVr()
+      })
+      return
+    }
+    if (mode === 'ar') {
+      if (store.ui.xrArSupported) void engine.toggleXrAr()
+      else void this.toggleAr()
+    } else if (store.ui.xrSupported) {
+      void engine.toggleVr()
+    } else {
+      void this.toggleFallbackVr()
+    }
+  }
+
+  /** Enter/leave non-WebXR stereo+gyroscope VR fallback. */
+  async toggleFallbackVr(): Promise<void> {
+    if (store.ui.fallbackVrActive) {
+      this.exitFallbackVr()
+      return
+    }
+    const engine = this.engine
+    if (!engine) {
+      store.ui.xrError = 'Load a repository first: the VR view needs the running scene.'
+      return
+    }
+    if (store.ui.arActive) this.stopAr()
+    if (store.ui.xrActive) {
+      await engine.toggleXr(store.ui.xrMode ?? 'vr')
+    }
+    store.ui.xrError = null
+    // Ask for motion-sensor permission in the click gesture where required.
+    await engine.enableGyro().catch(() => false)
+    if (this.engine !== engine || store.view !== 'stage') return
+    engine.enterFallbackVr()
+    store.ui.fallbackVrActive = true
+  }
+
+  /** Leave fallback stereo VR from the UI/Back handler. */
+  exitFallbackVr(): void {
+    this.engine?.exitFallbackVr()
+    store.ui.fallbackVrActive = false
   }
 
   /**
@@ -2022,7 +2158,8 @@ export class VisualizerController {
   }
 
   private resetEngine(): void {
-    if (store.ui.arActive || this.pageAr.running) this.stopAr()
+    if (store.ui.arActive || this.nativeArStarting || this.pageAr.running) this.stopAr()
+    if (store.ui.fallbackVrActive) this.exitFallbackVr()
     if (this.recorder) {
       void this.recorder.cancel()
       this.recorder = null

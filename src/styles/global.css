@@ -412,3 +412,11 @@ code,
     --stage-playback-offset: calc(env(safe-area-inset-bottom, 0px) + 96px);
   }
 }
+
+
+/* Native Android ARCore renders the camera preview behind the transparent WebView. */
+html.native-ar-passthrough,
+html.native-ar-passthrough body,
+html.native-ar-passthrough #app {
+  background: transparent !important;
+}

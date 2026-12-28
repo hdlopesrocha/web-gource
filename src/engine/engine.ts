@@ -6,7 +6,15 @@ import { OrbitCamera, type CameraOptions } from '../render/camera'
 import { CameraControls } from './controls'
 import { nextPlaybackSpeed } from './speeds'
 import { SceneRenderer, type RendererSettings } from '../render/renderer'
-import { XrSession, type XrCameraView, type XrFrameLike, type XrMode, type XrRendererLike } from '../render/xr'
+import {
+  XrSession,
+  XR_TABLE_SIZE,
+  XR_TO_GOURCE_ROTATION,
+  type XrCameraView,
+  type XrFrameLike,
+  type XrMode,
+  type XrRendererLike,
+} from '../render/xr'
 import { createDwellState, dwell, dwellProgress, XrReticle } from '../render/xr-ui'
 import {
   XR_SCREEN_CANVAS_HEIGHT,
@@ -193,6 +201,33 @@ export class Engine {
   private xrMode: XrMode | null = null
   /** True while page camera AR mode is active. */
   private pageAr = false
+  /** True while the non-WebXR stereo/gyro fallback VR mode is active. */
+  private fallbackVrActive = false
+  /** True while the Android shell's native ARCore session is active. */
+  private nativeArActive = false
+  /** Saved transforms for native ARCore mode. */
+  private nativeArSaved: {
+    rootPosition: THREE.Vector3
+    rootQuaternion: THREE.Quaternion
+    rootScale: THREE.Vector3
+    rigPosition: THREE.Vector3
+    rigQuaternion: THREE.Quaternion
+    cameraParent: THREE.Object3D | null
+    cameraPosition: THREE.Vector3
+    cameraQuaternion: THREE.Quaternion
+    cameraUp: THREE.Vector3
+    cameraNear: number
+    cameraFar: number
+    cameraFov: number
+    cameraAspect: number
+    cameraZoom: number
+    projectionMatrix: THREE.Matrix4
+    projectionMatrixInverse: THREE.Matrix4
+  } | null = null
+  private readonly nativeArMatrix = new THREE.Matrix4()
+  private readonly nativeArPosition = new THREE.Vector3()
+  private readonly nativeArQuaternion = new THREE.Quaternion()
+  private readonly nativeArScale = new THREE.Vector3()
   /** Export/recording temporarily forces the normal opaque backdrop. */
   private opaqueCapture = false
   /** Rig group the camera is parented to while an XR session runs. */
@@ -608,7 +643,7 @@ export class Engine {
   }
 
   private syncBackground(): void {
-    const transparent = !this.opaqueCapture && (this.pageAr || this.xrMode === 'ar')
+    const transparent = !this.opaqueCapture && (this.pageAr || this.xrMode === 'ar' || this.nativeArActive)
     this.renderer.setTransparentBackground(transparent)
   }
 
@@ -647,6 +682,169 @@ export class Engine {
       if (current === mode) return
     }
     await xr.enter(mode)
+  }
+
+  /* ------------------------------------------------------------------ *
+   * Fallback VR (gyro stereo) and native Android ARCore AR
+   * ------------------------------------------------------------------ */
+
+  /** True while the non-WebXR stereo VR fallback is active. */
+  get isFallbackVrActive(): boolean {
+    return this.fallbackVrActive
+  }
+
+  /** True while native Android ARCore tracking is driving the camera. */
+  get isNativeArActive(): boolean {
+    return this.nativeArActive
+  }
+
+  /** Enter the stereo/device-orientation fallback VR mode (no WebXR needed). */
+  enterFallbackVr(): void {
+    if (this.fallbackVrActive) return
+    if (this.nativeArActive) this.exitNativeAr()
+    if (this.pageAr) {
+      this.pageAr = false
+      this.syncBackground()
+    }
+    this.fallbackVrActive = true
+    store.ui.fallbackVrActive = true
+  }
+
+  /** Leave fallback VR and restore the normal orbit camera. */
+  exitFallbackVr(): void {
+    if (!this.fallbackVrActive) return
+    this.fallbackVrActive = false
+    store.ui.fallbackVrActive = false
+    this.rig.leaveFreeMode()
+    if (!store.settings.gyro) this.controls.disableGyro()
+  }
+
+  /** Enter native Android ARCore mode: floor-plane anchored scene, camera driven by native pose. */
+  enterNativeAr(): void {
+    if (this.nativeArActive) return
+    if (this.fallbackVrActive) this.exitFallbackVr()
+    if (this.pageAr) {
+      this.pageAr = false
+      this.syncBackground()
+    }
+    if (this.renderer.webgl.xr.isPresenting) return
+    const root = this.renderer.world
+    const camera = this.rig.camera
+    this.nativeArSaved = {
+      rootPosition: root.position.clone(),
+      rootQuaternion: root.quaternion.clone(),
+      rootScale: root.scale.clone(),
+      rigPosition: this.xrRig.position.clone(),
+      rigQuaternion: this.xrRig.quaternion.clone(),
+      cameraParent: camera.parent,
+      cameraPosition: camera.position.clone(),
+      cameraQuaternion: camera.quaternion.clone(),
+      cameraUp: camera.up.clone(),
+      cameraNear: camera.near,
+      cameraFar: camera.far,
+      cameraFov: camera.fov,
+      cameraAspect: camera.aspect,
+      cameraZoom: camera.zoom,
+      projectionMatrix: camera.projectionMatrix.clone(),
+      projectionMatrixInverse: camera.projectionMatrixInverse.clone(),
+    }
+    const bounds = this.sim.bounds()
+    const scale = XR_TABLE_SIZE / Math.max(0.001, bounds.radius * 2)
+    const cz = bounds.center.z ?? 0
+    root.quaternion.identity()
+    root.scale.setScalar(scale)
+    root.position.set(-bounds.center.x * scale, -bounds.center.y * scale, -cz * scale)
+    root.updateMatrixWorld(true)
+
+    if (this.xrRig.parent !== this.renderer.scene) this.renderer.scene.add(this.xrRig)
+    if (camera.parent !== this.xrRig) this.xrRig.add(camera)
+    this.xrRig.quaternion.copy(XR_TO_GOURCE_ROTATION)
+    // Until ARCore reports the floor height, assume a 1.5 m standing eye height.
+    this.xrRig.position.set(0, 0, 1.5)
+    this.xrRig.updateMatrixWorld(true)
+    camera.near = 0.05
+    camera.far = 500
+    camera.up.set(0, 0, 1)
+    camera.position.set(0, 1.5, 0)
+    camera.quaternion.identity()
+    camera.scale.set(1, 1, 1)
+    camera.updateMatrixWorld(true)
+    this.nativeArActive = true
+    store.ui.androidArActive = true
+    this.renderer.setNativeArCamera(camera)
+    this.syncBackground()
+  }
+
+  /** Apply one native ARCore frame (view/projection matrices in ARCore Y-up world). */
+  updateNativeArPose(
+    viewMatrix: number[],
+    projectionMatrix: number[],
+    floorY: number,
+    _tracking = 'TRACKING',
+  ): void {
+    if (!this.nativeArActive || viewMatrix.length < 16 || projectionMatrix.length < 16) return
+    const camera = this.rig.camera
+    try {
+      this.nativeArMatrix.fromArray(viewMatrix)
+      this.nativeArMatrix.invert()
+      this.nativeArMatrix.decompose(this.nativeArPosition, this.nativeArQuaternion, this.nativeArScale)
+      if (
+        !Number.isFinite(this.nativeArPosition.x) ||
+        !Number.isFinite(this.nativeArPosition.y) ||
+        !Number.isFinite(this.nativeArPosition.z) ||
+        !Number.isFinite(this.nativeArQuaternion.x) ||
+        !Number.isFinite(this.nativeArQuaternion.y) ||
+        !Number.isFinite(this.nativeArQuaternion.z) ||
+        !Number.isFinite(this.nativeArQuaternion.w)
+      ) {
+        return
+      }
+      camera.position.copy(this.nativeArPosition)
+      camera.quaternion.copy(this.nativeArQuaternion).normalize()
+      camera.scale.set(1, 1, 1)
+      const safeFloor = Number.isFinite(floorY) ? floorY : -1.5
+      this.xrRig.position.set(0, 0, -safeFloor)
+      this.xrRig.updateMatrixWorld(true)
+      camera.projectionMatrix.fromArray(projectionMatrix)
+      camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert()
+      camera.updateMatrixWorld(true)
+    } catch {
+      // Ignore malformed pose samples from a stopping session.
+    }
+  }
+
+  /** Leave native ARCore mode and restore the desktop scene/camera transforms. */
+  exitNativeAr(): void {
+    const saved = this.nativeArSaved
+    this.nativeArSaved = null
+    this.nativeArActive = false
+    store.ui.androidArActive = false
+    this.renderer.setNativeArCamera(null)
+    this.syncBackground()
+    if (!saved) return
+    const camera = this.rig.camera
+    if (camera.parent === this.xrRig) this.xrRig.remove(camera)
+    if (saved.cameraParent) saved.cameraParent.add(camera)
+    camera.position.copy(saved.cameraPosition)
+    camera.quaternion.copy(saved.cameraQuaternion)
+    camera.up.copy(saved.cameraUp)
+    camera.near = saved.cameraNear
+    camera.far = saved.cameraFar
+    camera.fov = saved.cameraFov
+    camera.aspect = saved.cameraAspect
+    camera.zoom = saved.cameraZoom
+    camera.projectionMatrix.copy(saved.projectionMatrix)
+    camera.projectionMatrixInverse.copy(saved.projectionMatrixInverse)
+    camera.updateMatrixWorld(true)
+    this.xrRig.position.copy(saved.rigPosition)
+    this.xrRig.quaternion.copy(saved.rigQuaternion)
+    this.xrRig.scale.set(1, 1, 1)
+    this.xrRig.updateMatrixWorld(true)
+    const root = this.renderer.world
+    root.position.copy(saved.rootPosition)
+    root.quaternion.copy(saved.rootQuaternion)
+    root.scale.copy(saved.rootScale)
+    root.updateMatrixWorld(true)
   }
 
   private ensureXr(): XrSession {
@@ -1361,6 +1559,24 @@ export class Engine {
       else this.xrFocus.copy(this.rig.focusPoint).applyMatrix4(this.renderer.world.matrixWorld)
       this.xr?.setFollowTarget(this.xrFocus)
       this.renderer.webgl.xr.updateCamera(this.rig.camera)
+    } else if (this.nativeArActive) {
+      // Native ARCore drives the camera pose directly; the scene stays fixed in
+      // the walking plane reported by the native floor estimate.
+      this.renderer.world.updateMatrixWorld(true)
+      this.xrRig.updateMatrixWorld(true)
+    } else if (this.fallbackVrActive) {
+      // Stereo fallback VR uses the device gyroscope/rotation vector for head
+      // look while keeping the player anchor stationary (no WebXR required).
+      this.controls.update(simDt, this.rig, {
+        gyro: true,
+        gamepad: store.settings.gamepad,
+        gamepadSensitivity: store.settings.gamepadSensitivity,
+      })
+      // Without a gyro reading (for example on desktop), let mouse/touch orbit
+      // the scene inside the stereo split instead of freezing the view.
+      if (!this.rig.isFree) {
+        this.rig.update(simDt, { ...this.cameraOptions, flat: false }, focus, bounds)
+      }
     } else {
       // A gamepad or the gyroscope takes the camera before the automatic
       // framing runs, so flying the view is never fought by follow behaviour.
@@ -1379,7 +1595,11 @@ export class Engine {
     if (this.renderer.webgl.xr.isPresenting) this.updateXrUi(simDt)
     else if (this.xrPanel) this.destroyXrUi()
 
-    this.renderer.render(this.rig.camera)
+    if (this.fallbackVrActive) {
+      this.renderer.renderStereo(this.rig.camera, Math.max(0.5, this.rig.viewHeight / 30))
+    } else {
+      this.renderer.render(this.rig.camera)
+    }
 
     // While recording, keep the composite (scene + panels) up to date so the
     // capture stream sees the same overlay the exported video gets.
@@ -1712,6 +1932,8 @@ export class Engine {
 
   dispose(): void {
     this.disposed = true
+    if (this.nativeArActive) this.exitNativeAr()
+    if (this.fallbackVrActive) this.exitFallbackVr()
     this.stop()
     this.destroyXrUi()
     this.xr?.dispose()

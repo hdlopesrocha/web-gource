@@ -170,9 +170,15 @@ export class SceneRenderer {
   private transparentBackground = false
   private fileCapacity: number
   private dirCapacity: number
-  /** Scratch camera for the headset pose, expressed in tabletop coordinates. */
+  /** Scratch camera for the headset/native-AR pose, expressed in tabletop coordinates. */
   private readonly xrView = new THREE.PerspectiveCamera()
   private readonly worldInverse = new THREE.Matrix4()
+  /** Native Android ARCore camera used as the rendering view when active. */
+  private nativeArCamera: THREE.Camera | null = null
+  /** Two temporary eye cameras for non-WebXR stereo VR. */
+  private readonly stereoLeft = new THREE.PerspectiveCamera()
+  private readonly stereoRight = new THREE.PerspectiveCamera()
+  private readonly stereoOffset = new THREE.Vector3()
 
   constructor(canvas: HTMLCanvasElement, options: SceneRendererOptions = {}) {
     this.canvas = canvas
@@ -239,6 +245,14 @@ export class SceneRenderer {
   /** True while the gradient backdrop is hidden for camera/XR passthrough. */
   get passthrough(): boolean {
     return this.transparentBackground
+  }
+
+  /**
+   * Use a native AR camera (already in scene coordinates) for camera-facing
+   * layers and rendering; pass null to return to the orbit camera.
+   */
+  setNativeArCamera(camera: THREE.Camera | null): void {
+    this.nativeArCamera = camera
   }
 
   /**
@@ -622,14 +636,18 @@ export class SceneRenderer {
    * `PlasmaField.syncCamera`), not from this stereo union frustum.
    */
   private viewCamera(camera: OrbitCamera): THREE.Camera {
-    if (!this.gl.xr.isPresenting) return camera.camera
-    const xrCamera = this.gl.xr.getCamera()
+    if (this.gl.xr.isPresenting) return this.viewFromWorldCamera(this.gl.xr.getCamera())
+    if (this.nativeArCamera) return this.viewFromWorldCamera(this.nativeArCamera)
+    return camera.camera
+  }
+
+  private viewFromWorldCamera(worldCamera: THREE.Camera): THREE.Camera {
     this.world.updateMatrixWorld()
     this.worldInverse.copy(this.world.matrixWorld).invert()
-    this.xrView.matrixWorld.multiplyMatrices(this.worldInverse, xrCamera.matrixWorld)
+    this.xrView.matrixWorld.multiplyMatrices(this.worldInverse, worldCamera.matrixWorld)
     this.xrView.matrixWorld.decompose(this.xrView.position, this.xrView.quaternion, this.xrView.scale)
-    this.xrView.projectionMatrix.copy(xrCamera.projectionMatrix)
-    this.xrView.projectionMatrixInverse.copy(xrCamera.projectionMatrixInverse)
+    this.xrView.projectionMatrix.copy(worldCamera.projectionMatrix)
+    this.xrView.projectionMatrixInverse.copy(worldCamera.projectionMatrixInverse)
     this.xrView.updateMatrixWorld(true)
     return this.xrView
   }
@@ -637,6 +655,51 @@ export class SceneRenderer {
   render(camera: THREE.Camera): void {
     if (this.disposed) return
     this.gl.render(this.scene, camera)
+  }
+
+  /**
+   * Side-by-side stereo render of the ordinary WebGL scene (fallback VR when
+   * WebXR is unavailable, for example inside Android WebView). Two eye cameras
+   * share the base camera orientation with a small lateral IPD offset and half
+   * viewport aspect; the main renderer state is restored to full-screen after.
+   */
+  renderStereo(camera: THREE.PerspectiveCamera, separation: number): void {
+    if (this.disposed) return
+    const gl = this.gl
+    const width = gl.domElement.width
+    const height = gl.domElement.height
+    const pixelRatio = Math.max(1e-6, gl.getPixelRatio())
+    if (width < 2 || height < 2) {
+      gl.render(this.scene, camera)
+      return
+    }
+    const logicalWidth = width / pixelRatio
+    const logicalHeight = height / pixelRatio
+    const halfWidth = logicalWidth / 2
+    const halfSeparation = Number.isFinite(separation) ? Math.max(0, separation) / 2 : 0
+    this.stereoOffset.set(1, 0, 0).applyQuaternion(camera.quaternion).multiplyScalar(halfSeparation)
+    const setup = (target: THREE.PerspectiveCamera, sign: number): void => {
+      target.position.copy(camera.position).addScaledVector(this.stereoOffset, sign)
+      target.quaternion.copy(camera.quaternion)
+      target.up.copy(camera.up)
+      target.fov = camera.fov
+      target.near = camera.near
+      target.far = camera.far
+      target.aspect = halfWidth / Math.max(1, logicalHeight)
+      target.updateProjectionMatrix()
+      target.updateMatrixWorld(true)
+    }
+    setup(this.stereoLeft, -1)
+    setup(this.stereoRight, 1)
+    gl.setScissorTest(true)
+    gl.setViewport(0, 0, halfWidth, logicalHeight)
+    gl.setScissor(0, 0, halfWidth, logicalHeight)
+    gl.render(this.scene, this.stereoLeft)
+    gl.setViewport(halfWidth, 0, halfWidth, logicalHeight)
+    gl.setScissor(halfWidth, 0, halfWidth, logicalHeight)
+    gl.render(this.scene, this.stereoRight)
+    gl.setScissorTest(false)
+    gl.setViewport(0, 0, logicalWidth, logicalHeight)
   }
 
   /**

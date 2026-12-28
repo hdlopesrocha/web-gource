@@ -87,6 +87,11 @@ android {
 }
 
 dependencies {
+    // Optional native ARCore tracking fallback: Android WebView does not expose WebXR.
+    implementation('com.google.ar:core:1.45.0') {
+        // Only compile-time annotations are pulled transitively; keep the APK AndroidX-free.
+        exclude group: 'androidx.annotation', module: 'annotation'
+    }
     testImplementation 'junit:junit:4.13.2'
 }
 

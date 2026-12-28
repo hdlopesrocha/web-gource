@@ -212,10 +212,18 @@ export interface UiState {
   xrBoundaryDistance: number | null
   /** True when the browser exposes a camera for page AR mode. */
   arSupported: boolean
-  /** True while the page AR camera background is active. */
+  /** True while the page AR camera background or native ARCore is active. */
   arActive: boolean
-  /** Last page AR failure, shown on the stage. */
+  /** Last AR failure, shown on the stage. */
   arError: string | null
+  /** True when the Android shell can run native ARCore tracking. */
+  nativeArSupported: boolean
+  /** True while the native Android ARCore camera/pose session is active. */
+  androidArActive: boolean
+  /** True when the gyroscope stereo fallback VR path is available. */
+  fallbackVrSupported: boolean
+  /** True while the non-WebXR stereo VR fallback is running. */
+  fallbackVrActive: boolean
   /** Selected VR camera view, shared by the headset menu and the desktop toolbar. */
   xrCameraView: 'origin' | 'top' | 'gource'
   /** True while a gamepad the browser reports is connected. */
@@ -551,6 +559,10 @@ export const store = reactive<AppState>({
     arSupported: false,
     arActive: false,
     arError: null,
+    nativeArSupported: false,
+    androidArActive: false,
+    fallbackVrSupported: false,
+    fallbackVrActive: false,
     xrCameraView: 'origin',
     gamepadConnected: false,
     gyroActive: false,

@@ -595,10 +595,11 @@ describe('StageView', () => {
       expect(store.ui.xrTracking).toBe('unavailable')
       const vr = wrapper.findAll('button').find((entry) => entry.text().trim() === 'VR')
       const xrAr = wrapper.findAll('button').find((entry) => entry.text().trim() === 'XR AR')
-      expect(vr?.attributes('disabled')).toBeDefined()
-      expect(xrAr?.attributes('disabled')).toBeDefined()
-      expect(vr?.attributes('title')).toMatch(/WebXR headset/i)
-      expect(xrAr?.attributes('title')).toMatch(/AR-capable/i)
+      // Fallback modes stay enabled even without WebXR.
+      expect(vr?.attributes('disabled')).toBeUndefined()
+      expect(xrAr?.attributes('disabled')).toBeUndefined()
+      expect(vr?.attributes('title')).toMatch(/side-by-side stereo/i)
+      expect(xrAr?.attributes('title')).toMatch(/fallback/i)
       // Session-only controls are not shown when no session is running.
       expect(wrapper.findAll('button').some((entry) => entry.text().trim() === 'Recalibrate')).toBe(false)
       expect(wrapper.findAll('button').some((entry) => entry.text().trim() === 'Reset view')).toBe(false)
@@ -1069,7 +1070,8 @@ describe('panels', () => {
         .find((entry) => entry.find('h3').text().includes('WebXR 6DoF'))!
       expect(unavailableSection.text()).toMatch(/WebXR is not available/i)
       expect(unavailableSection.findAll('input[type="range"]')).toHaveLength(0)
-      expect(unavailableSection.text()).not.toContain('Enter VR')
+      expect(unavailableSection.text()).toContain('Enter VR (stereo fallback)')
+      expect(unavailableSection.text()).toContain('Enter AR')
       unavailable.unmount()
 
       store.ui.xrSupported = true

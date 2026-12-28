@@ -11,6 +11,16 @@ matching `## [version]` section by the GitHub Release workflow.
 Changes queued for the next release go here. Add the new version section with its
 release date when preparing a release.
 
+## [1.0.4] - 2026-12-28
+
+### Fixed
+
+- Enabled working VR/AR instead of disabling the controls when WebXR is unavailable (including the Android
+  WebView APK): VR falls back to gyroscope-tracked side-by-side stereo rendering; AR/XR AR uses optional native
+  Android ARCore camera preview + pose/projection/floor streaming behind the transparent WebView, falling back to
+  the page camera overlay when ARCore is unavailable. Toolbar and Settings buttons stay enabled and report the
+  active fallback. WebXR-capable browsers continue to use full WebXR 6DoF VR/AR.
+
 ## [1.0.3] - 2026-12-28
 
 ### Fixed

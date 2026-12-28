@@ -13,7 +13,7 @@ import { EXPORT_FPS } from '../engine/export/frames'
 import { PLAYBACK_SPEEDS } from '../engine/speeds'
 import { isArSupported, isXrSupported, XR_TRACKING_LABELS } from '../render/xr'
 import { isPageArSupported } from '../render/ar'
-import { androidIsFullscreen, androidSetFullscreen, hasAndroidBridge } from '../platform/android'
+import { androidIsFullscreen, androidSetFullscreen, hasAndroidBridge, isNativeArSupported } from '../platform/android'
 
 const canvas = ref<HTMLCanvasElement | null>(null)
 const arVideo = ref<HTMLVideoElement | null>(null)
@@ -43,14 +43,19 @@ const providers = computed(() => [...new Set(repos.value.map((entry) => entry.pr
  * the browser exposes no immersive device, so the feature is discoverable.
  */
 const vrTitle = computed(() => {
-  if (!store.ui.xrSupported) return 'Immersive VR needs a WebXR headset and a browser that supports it (Chrome/Edge on desktop, or a standalone headset browser)'
-  if (store.ui.xrActive && store.ui.xrMode === 'ar') return 'Switch from AR to immersive VR'
-  return store.ui.xrActive ? 'Leave the immersive VR session' : 'View the scene in VR (WebXR)'
+  if (store.ui.xrActive && store.ui.xrMode === 'ar') return 'Switch from AR to WebXR VR'
+  if (store.ui.xrActive) return 'Leave the immersive VR session'
+  if (store.ui.fallbackVrActive) return 'Leave stereo fallback VR'
+  if (store.ui.xrSupported) return 'View the scene in VR (WebXR)'
+  return 'Enter VR: gyroscope-tracked side-by-side stereo (no WebXR required)'
 })
 
 const arTitle = computed(() => {
-  if (!store.ui.arSupported) return 'AR mode overlays the scene on your camera; this browser does not expose camera capture'
-  return store.ui.arActive ? 'Leave AR mode and release the camera' : 'AR mode: view the scene over your camera'
+  if (store.ui.arActive) {
+    return store.ui.androidArActive ? 'Leave native ARCore tracking' : 'Leave AR mode and release the camera'
+  }
+  if (store.ui.nativeArSupported) return 'Enter AR with native Android ARCore tracking on the walking plane'
+  return 'AR mode overlays the scene on your camera; this browser does not expose camera capture'
 })
 
 const xrTrackingLabel = computed(() => XR_TRACKING_LABELS[store.ui.xrTracking])
@@ -62,9 +67,13 @@ const xrBoundaryNotice = computed(() => {
 })
 
 const xrArTitle = computed(() => {
-  if (!store.ui.xrArSupported) return 'WebXR AR (camera passthrough) needs an AR-capable device and browser'
   if (store.ui.xrActive && store.ui.xrMode === 'ar') return 'Leave the immersive AR session'
-  return store.ui.xrActive ? 'Switch from VR to immersive AR passthrough' : 'View the scene in AR passthrough (WebXR)'
+  if (store.ui.androidArActive) return 'Leave native Android ARCore tracking'
+  if (store.ui.xrArSupported) {
+    return store.ui.xrActive ? 'Switch from VR to immersive AR passthrough' : 'View the scene in AR passthrough (WebXR)'
+  }
+  if (store.ui.nativeArSupported) return 'Enter AR with native Android ARCore fallback (WebXR is unavailable in WebView)'
+  return 'Enter AR camera fallback (WebXR is unavailable on this device)'
 })
 
 const summary = computed(() => {
@@ -198,6 +207,10 @@ function onViewportPointerUp(event: PointerEvent): void {
     controller.recenterVr()
     return
   }
+  if (store.ui.fallbackVrActive) {
+    controller.recalibrateOrientation()
+    return
+  }
   if (!store.settings.gyro || !store.ui.gyroActive) return
   controller.recalibrateOrientation()
 }
@@ -214,22 +227,36 @@ onMounted(() => {
   if (canvas.value && container.value) controller.attach(canvas.value, container.value)
   controller.setArVideo(arVideo.value)
   if (hasAndroidBridge()) fullscreen.value = androidIsFullscreen()
-  store.ui.arSupported = isPageArSupported()
-  // Detected once per mount: the answer does not change while the page lives.
+  store.ui.fallbackVrSupported = true
+  store.ui.nativeArSupported = isNativeArSupported()
+  store.ui.arSupported = isPageArSupported() || store.ui.nativeArSupported
+  document.documentElement.classList.toggle('native-ar-passthrough', store.ui.androidArActive)
+  // Detect WebXR capability once; fallback stereo VR / native-page AR stay enabled.
   void Promise.all([isXrSupported(), isArSupported()]).then(([vr, ar]) => {
     store.ui.xrSupported = vr
     store.ui.xrArSupported = ar
+    store.ui.nativeArSupported = isNativeArSupported()
+    store.ui.arSupported = isPageArSupported() || store.ui.nativeArSupported
     if (!store.ui.xrActive) {
       const available = vr || ar
       store.ui.xrTracking = available ? 'ready' : 'unavailable'
       store.ui.xrTrackingMessage = available
         ? `${vr ? 'VR' : ''}${vr && ar ? ' + ' : ''}${ar ? 'AR' : ''} supported`
-        : 'WebXR is not available in this browser'
+        : store.ui.fallbackVrSupported
+          ? 'WebXR unavailable · stereo VR and AR fallbacks ready'
+          : 'WebXR is not available in this browser'
     }
   })
 })
 
+watch(
+  () => store.ui.androidArActive,
+  (active) => {
+    document.documentElement.classList.toggle('native-ar-passthrough', active)
+  },
+)
 onBeforeUnmount(() => {
+  document.documentElement.classList.remove('native-ar-passthrough')
   window.removeEventListener('keydown', onKeydown)
   document.removeEventListener('fullscreenchange', onFullscreenChange)
   // Release the renderer and the canvas reference; a future mount re-attaches.
@@ -238,13 +265,15 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="stage" :class="{ 'recording-active': store.recording.active }">
+  <div class="stage" :class="{ 'recording-active': store.recording.active, 'native-ar': store.ui.androidArActive }">
     <div ref="container" class="viewport" @pointerdown="onViewportPointerDown" @pointerup="onViewportPointerUp">
       <video ref="arVideo" class="ar-feed" :class="{ active: store.ui.arActive }" autoplay muted playsinline aria-hidden="true" />
       <canvas ref="canvas" class="scene" />
       <div class="vignette" :class="{ ar: store.ui.arActive }" aria-hidden="true" />
-      <div v-if="store.ui.xrActive || store.ui.arActive || store.ui.gyroActive || store.ui.gamepadConnected" class="controls-hint panel">
+      <div v-if="store.ui.xrActive || store.ui.fallbackVrActive || store.ui.arActive || store.ui.gyroActive || store.ui.gamepadConnected" class="controls-hint panel">
         <template v-if="store.ui.xrActive">{{ store.ui.xrMode === 'ar' ? 'AR' : 'VR' }} · {{ xrTrackingLabel }} · gaze to select · trigger or click recenters</template>
+        <template v-else-if="store.ui.fallbackVrActive">VR · stereo gyro · tap to recalibrate</template>
+        <template v-else-if="store.ui.androidArActive">AR · native Android tracking</template>
         <template v-else-if="store.ui.arActive">AR · camera passthrough</template>
         <template v-else-if="store.ui.gyroActive">Head tracking · click to recalibrate</template>
         <template v-else>Gamepad connected</template>
@@ -298,7 +327,6 @@ onBeforeUnmount(() => {
             class="btn ghost small"
             :class="{ active: store.ui.arActive }"
             type="button"
-            :disabled="!store.ui.arSupported"
             :title="arTitle"
             @click="controller.toggleAr()"
           >
@@ -306,23 +334,21 @@ onBeforeUnmount(() => {
           </button>
           <button
             class="btn ghost small"
-            :class="{ active: store.ui.xrActive && store.ui.xrMode === 'vr' }"
+            :class="{ active: (store.ui.xrActive && store.ui.xrMode === 'vr') || store.ui.fallbackVrActive }"
             type="button"
-            :disabled="!store.ui.xrSupported"
             :title="vrTitle"
             @click="controller.toggleVr()"
           >
-            {{ store.ui.xrActive && store.ui.xrMode === 'vr' ? 'Exit VR' : 'VR' }}
+            {{ (store.ui.xrActive && store.ui.xrMode === 'vr') || store.ui.fallbackVrActive ? 'Exit VR' : 'VR' }}
           </button>
           <button
             class="btn ghost small"
-            :class="{ active: store.ui.xrActive && store.ui.xrMode === 'ar' }"
+            :class="{ active: (store.ui.xrActive && store.ui.xrMode === 'ar') || store.ui.androidArActive }"
             type="button"
-            :disabled="!store.ui.xrArSupported"
             :title="xrArTitle"
             @click="controller.toggleXrAr()"
           >
-            {{ store.ui.xrActive && store.ui.xrMode === 'ar' ? 'Exit XR AR' : 'XR AR' }}
+            {{ (store.ui.xrActive && store.ui.xrMode === 'ar') || store.ui.androidArActive ? 'Exit XR AR' : 'XR AR' }}
           </button>
           <button
             v-if="store.ui.xrActive"
@@ -492,6 +518,16 @@ onBeforeUnmount(() => {
   position: absolute;
   inset: 0;
   overflow: hidden;
+}
+
+/* Native Android ARCore camera preview is a TextureView behind the transparent WebView. */
+.stage.native-ar,
+.stage.native-ar .viewport {
+  background: transparent;
+}
+
+.stage.native-ar .vignette {
+  background: none;
 }
 
 .viewport {

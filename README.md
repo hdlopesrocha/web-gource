@@ -102,6 +102,13 @@ The Android app is a WebView shell (same architecture as Open Sky VR / Nostr Pub
   using WebView's HTTP cache and the web app's persistent IndexedDB request cache. IndexedDB/localStorage, WebGL,
   Canvas, Web Audio and fetch therefore run on a secure HTTPS origin without any web server on the phone.
   GitHub/GitLab API requests go directly from the WebView with the normal `INTERNET` permission and CORS rules.
+* **Native Android ARCore AR + stereo VR fallback** — `NativeArController.java` optionally starts an ARCore
+  session (`com.google.ar:core`, Google Play Services for AR requested on demand), renders the rear camera preview
+  to a TextureView behind the transparent WebView, and streams ARCore view/projection matrices plus floor height
+  to `window.__webGourceNativeArPose`. The web app places the repository XY plane on that floor and maps the camera
+  through the same Y-up→Z-up conversion, so objects remain fixed on the walking plane. When ARCore is unavailable
+  the camera overlay remains available. `Engine` fallback VR renders side-by-side stereo via
+  `SceneRenderer.renderStereo`, driven by the existing gyroscope/rotation-vector head tracking; no WebXR is needed.
 * **Native gyroscope head tracking** — `SensorManager` rotation vector (or game rotation vector fallback) is
   converted with `SensorManager.getQuaternionFromVector` and streamed to
   `window.__webGourceNativeOrientation(x, y, z, w, screenAngleDegrees)` at game rate. The web app's existing
@@ -135,12 +142,14 @@ The Android app is a WebView shell (same architecture as Open Sky VR / Nostr Pub
 
 ### Android limitations and compatibility
 
-* **WebXR requires a WebXR-capable browser.** Android WebView does not expose `navigator.xr` immersive sessions, so
-  the bundled Android app shows the same honest **WebXR unavailable** status in Settings and keeps the non-XR
-  experience: touch orbit/pan/zoom, desktop-style panels, rotation-vector **gyroscope head tracking**, **AR** page
-  camera passthrough, music/microphone, MP3 upload, video export (where the WebView Chromium version supports
-  WebCodecs/MediaRecorder), and all timeline/filter features. For **WebXR immersive AR/VR** on Android use a
-  WebXR-capable browser such as Chrome on an ARCore/WebXR device at <https://hdlopesrocha.github.io/web-gource/>.
+* **WebXR requires a WebXR-capable browser, with automatic fallbacks elsewhere.** Android WebView does not expose
+  `navigator.xr` immersive sessions, so the Android app enables working non-WebXR fallbacks instead of disabling the
+  buttons: **VR** enters gyroscope-tracked side-by-side stereo VR (using the native rotation-vector stream), while
+  **AR / XR AR** uses native Android **ARCore** motion tracking with the rear camera preview behind the transparent
+  WebGL scene and a floor-plane-anchored repository (falling back to the camera overlay if ARCore is unavailable).
+  In browsers without WebXR the same stereo VR and camera-AR fallbacks are enabled, and a WebXR-capable browser
+  (such as Chrome on an ARCore/WebXR device or a standalone headset browser) still uses full WebXR 6DoF VR/AR at
+  <https://hdlopesrocha.github.io/web-gource/>.
 * Android WebView version and device GPU/encoder determine WebGL 2 performance and whether WebCodecs deterministic
   export or live `MediaRecorder` capture is offered; the UI probes capabilities at runtime and reports unsupported
   encoders exactly as in the browser rather than faking a file. MP4 availability depends on the device AVC/AAC
@@ -519,7 +528,11 @@ The stage toolbar has:
 * **VR** — enters/leaves `immersive-vr` when supported (otherwise disabled with the reason in its title).
 * **XR AR** — enters/leaves `immersive-ar` passthrough when supported. Inside either session the in-scene header
   has an **AR / VR** switch (when the other mode is supported) and an **Exit VR / Exit AR** button.
-* **AR** — the non-WebXR page camera overlay described below. Entering a WebXR session releases the page camera.
+* **AR** — the non-WebXR camera AR mode: native Android ARCore floor-tracked pass-through in the APK, or the page
+  camera overlay in browsers without WebXR/native AR. Entering a WebXR session releases the page camera.
+* When WebXR is not exposed, **VR** automatically enters the gyroscope-tracked side-by-side stereo fallback, and
+  **XR AR** routes to native ARCore (Android) or the camera overlay; the toolbar buttons stay enabled with
+  explanatory titles instead of being disabled.
 
 Settings → Camera → **WebXR 6DoF tracking & locomotion** mirrors the session controls on desktop/mobile:
 **Enter VR**, **Enter XR AR**, **Exit XR**, **Recalibrate position**, **Reset / recenter view**, tracking status and
@@ -971,7 +984,7 @@ Export uses `MediaRecorder` with `HTMLCanvasElement.captureStream()` — everyth
 
 ## Testing
 
-`npm test` runs 566 tests with mocked provider payloads — no network access:
+`npm test` runs 567 tests with mocked provider payloads — no network access:
 
 * URL parsing (bare input, SCP syntax, `.git`, UI routes, nested GitLab groups, Enterprise hosts);
 * GitHub provider: pagination, cache reuse, rename/delete/copy mapping, 300-file truncation,

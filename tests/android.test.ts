@@ -11,7 +11,13 @@ import {
   androidSetFullscreen,
   androidShowToast,
   hasAndroidBridge,
+  hasNativeArBridge,
   isAndroidApp,
+  isNativeArSupported,
+  startNativeArBridge,
+  stopNativeArBridge,
+  subscribeNativeArEvents,
+  subscribeNativeArPose,
   resetAndroidBridgeForTest,
   subscribeAndroidOrientation,
 } from '../src/platform/android'
@@ -127,6 +133,42 @@ describe('Android platform bridge', () => {
     resetAndroidBridgeForTest()
     Object.defineProperty(window, 'WebGourceAndroid', { value: bridge, configurable: true })
     expect(androidDeviceInfo()).toBeNull()
+  })
+
+  it('forwards native Android ARCore fallback events, poses and controls', () => {
+    const startNativeAr = vi.fn(() => 'starting')
+    const stopNativeAr = vi.fn()
+    installBridge({
+      isNativeArSupported: vi.fn(() => true),
+      startNativeAr,
+      stopNativeAr,
+    })
+    const events: string[] = []
+    const poses: Array<{ floorY: number; tracking: string }> = []
+    const offEvents = subscribeNativeArEvents((event) => events.push(event.state))
+    const offPoses = subscribeNativeArPose((pose) => poses.push({ floorY: pose.floorY, tracking: pose.tracking }))
+
+    expect(hasNativeArBridge()).toBe(true)
+    expect(isNativeArSupported()).toBe(true)
+    expect(startNativeArBridge()).toBe('starting')
+    expect(startNativeAr).toHaveBeenCalledTimes(1)
+    window.__webGourceNativeArEvent?.('started', '')
+    expect(events).toEqual(['started'])
+
+    const viewMatrix = Array.from({ length: 16 }, (_, index) => index)
+    const projectionMatrix = Array.from({ length: 16 }, (_, index) => index * 2)
+    window.__webGourceNativeArPose?.(viewMatrix, projectionMatrix, -1.5, 'TRACKING')
+    expect(poses).toEqual([{ floorY: -1.5, tracking: 'TRACKING' }])
+    // Malformed matrix samples are ignored.
+    window.__webGourceNativeArPose?.([1, 2, 3], projectionMatrix, -1.5, 'TRACKING')
+    expect(poses).toHaveLength(1)
+
+    stopNativeArBridge()
+    expect(stopNativeAr).toHaveBeenCalledTimes(1)
+    offEvents()
+    offPoses()
+    window.__webGourceNativeArEvent?.('stopped', '')
+    expect(events).toEqual(['started'])
   })
 
   it('streams native rotation-vector orientation only while subscribed', () => {

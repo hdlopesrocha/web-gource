@@ -14,7 +14,8 @@ bridges that are no-ops in normal browsers.
 - Label: **Web Gource**
 - Min SDK: 26 (Android 8.0); compile/target SDK: 35
 - Gradle 8.10.2, Android Gradle Plugin 8.8.1, Java 17+
-- No AndroidX runtime dependencies (single Java `Activity` + platform WebView)
+- No AndroidX runtime dependencies (single Java `Activity` + platform WebView; optional `com.google.ar:core`
+  native ARCore library with the transitive annotation-only AndroidX artifact excluded)
 - Release assets: `WebGource-vX.Y.Z.apk`, `WebGource-latest.apk`, `WebGource-vX.Y.Z.apk.sha256`
 - Latest download URL: <https://github.com/hdlopesrocha/web-gource/releases/latest/download/WebGource-latest.apk>
 
@@ -39,6 +40,7 @@ android/
   app/build.gradle    Version from package.json; builds dist/, syncs assets/www; signing from keystore.properties
   app/src/main/java/com/hdlopesrocha/webgource/
     MainActivity.java WebView shell, permissions, sensor bridge, downloads, file chooser, fullscreen, Back
+    NativeArController.java Optional ARCore camera-preview + pose/projection/floor bridge (no WebXR in WebView)
     WebAssets.java    Serves assets/www securely at https://appassets.androidplatform.net
     PlatformUtils.java Pure policies: trusted origin, sanitization, rotation mapping, file-chooser MIME
   app/src/main/res/   Adaptive launcher icon, dark edge-to-edge theme, strings/colors
@@ -76,11 +78,15 @@ requests are made directly by the WebView (both allow CORS from the app origin).
 | Fullscreen | `setFullscreen(boolean)` / `isFullscreen()` toggle edge-to-edge immersive system bars; `toggleFullscreen()` in StageView routes to it on Android. |
 | Hardware Back | `MainActivity.onBackPressed()` evaluates `window.__webGourceHandleBack()`; the web handler closes Help/Settings/Authors/Activity, stops page AR, exits XR (if any), or returns from stage to landing; otherwise the activity finishes. |
 | Navigation / lifecycle | External links open in the system browser; config changes avoid Activity recreation and dispatch `resize`; pause/resume pauses WebView timers and sensors; destroy cleans callbacks, downloads, sensors and JS interface. |
+| Fallback stereo VR | When WebXR is unavailable (Android WebView), **VR** enters a gyroscope-tracked side-by-side stereo mode rendered by `SceneRenderer.renderStereo` and driven by the existing native rotation-vector stream. |
+| Native ARCore AR | When available, **AR** starts `NativeArController`: ARCore renders rear-camera preview into a TextureView behind the transparent WebView (WebView background transparent, page CSS transparent) and streams exact view/projection matrices plus detected floor height to `window.__webGourceNativeArPose`. The shared Three.js scene maps the repository plane onto that floor, keeping object positions fixed in the walking plane. Falls back to the camera overlay if ARCore is unavailable/declined. |
 | Branding | Adaptive vector launcher icon matching the Web Gource node/tree favicon and a native dark loading screen that fades when `onPageFinished` fires. |
 
 ### Android limitations
 
-- **WebXR is not exposed by Android WebView.** Immersive VR/AR sessions remain available in WebXR-capable browsers
+- **WebXR is not exposed by Android WebView; fallbacks are enabled instead.** The APK does not disable VR/AR: VR
+  runs the stereo gyro fallback and AR/XR AR runs native ARCore when Google Play Services for AR is installed
+  (or the camera overlay otherwise). Immersive WebXR sessions remain available in WebXR-capable browsers
   (for example Chrome on ARCore devices) at the published HTTPS site. Inside the Android app, the existing WebXR
   capability probe correctly reports unavailable and shows the disabled-state explanation, while page AR, native
   rotation-vector head tracking, touch desktop-style controls, music/microphone, MP3 upload, downloads and export
@@ -130,7 +136,7 @@ builds or selects the signed APK, verifies it with `apksigner`/`aapt`, and publi
 
 ## Verification performed in this implementation
 
-- `npm test` — full web suite (40 test files, 566 tests, including `tests/android.test.ts` bridging, download streaming, orientation and hardware Back tests, `tests/http.test.ts` malformed-JSON retry/abort coverage, and WebXR floor-plane anchoring/re-entry tests).
+- `npm test` — full web suite (40 test files, 567 tests, including `tests/android.test.ts` bridging, download streaming, orientation and hardware Back tests, `tests/http.test.ts` malformed-JSON retry/abort coverage, and WebXR floor-plane anchoring/re-entry tests).
 - `npm run typecheck` — TypeScript/Vue checks.
 - `npm run build` — production web bundle.
 - `cd android && ./gradlew :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease :app:lintDebug -PskipWebBuild`
