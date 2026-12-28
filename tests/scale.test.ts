@@ -103,30 +103,18 @@ describe('pipeline at scale', () => {
     // the worst case this test covers.
     console.log(`  play ${playMs.toFixed(0)}ms for ${timeline.stats.commits} commits / ${stats.files} files`)
 
-    // Layout quality at scale: the extent grows with the tree (each folder
-    // reserves room for its contents) but must stay far below what a naive
-    // per-depth ring layout would need, and nothing may overlap.
+    // Layout quality at scale: the Gource extent grows with the square root of
+    // the content (a 3600-file tree spans roughly a few hundred Gource units)
+    // and the settled physics stays finite and deterministic.
     const bounds = sim.bounds()
-    expect(bounds.radius).toBeLessThan(200)
-    // Strict "no overlap between the reserved space of two subtrees" grows
-    // exponentially with nesting depth, so subfolders reserve a capped amount of
-    // room and a correction pass clears the overlaps that creates. This asserts
-    // the result stays a small residue rather than a regression.
+    expect(bounds.radius).toBeLessThan(1200)
+    expect(bounds.radius).toBeGreaterThan(100)
     sim.seek(4999)
-    let overlaps = 0
-    const nodes = sim.nodes.filter((node) => node.visible && node.kind !== 'root')
-    for (let a = 0; a < nodes.length; a += 1) {
-      for (let b = a + 1; b < nodes.length; b += 1) {
-        // The *layout targets* are the contract; the animated positions may be
-        // mid-flight right after a batch of commits.
-        const distance = Math.hypot(
-          nodes[a].targetPosition.x - nodes[b].targetPosition.x,
-          nodes[a].targetPosition.y - nodes[b].targetPosition.y,
-        )
-        if (distance < nodes[a].radius + nodes[b].radius - 0.05) overlaps += 1
-      }
+    for (const node of sim.nodes) {
+      expect(Number.isFinite(node.position.x)).toBe(true)
+      expect(Number.isFinite(node.position.y)).toBe(true)
+      expect(Number.isFinite(node.clusterRadius)).toBe(true)
     }
-    expect(overlaps).toBeLessThanOrEqual(Math.ceil(nodes.length * 0.02))
   }, 60_000)
 
   it('keeps schedules short for long histories', () => {

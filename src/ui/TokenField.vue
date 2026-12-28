@@ -12,6 +12,7 @@ import {
   store,
   tokenHoldersFor,
 } from '../state/store'
+import { androidReadClipboard } from '../platform/android'
 
 /**
  * Personal access token field.
@@ -134,6 +135,13 @@ async function paste(): Promise<void> {
     commit(clipboard)
     input.value?.focus()
   } catch {
+    const nativeText = androidReadClipboard()
+    if (nativeText && nativeText.trim()) {
+      text.value = nativeText
+      commit(nativeText)
+      input.value?.focus()
+      return
+    }
     error.value = 'Clipboard access was blocked — click the field and paste with Ctrl/Cmd+V.'
     input.value?.focus()
   }

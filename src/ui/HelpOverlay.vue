@@ -1,5 +1,8 @@
 <script setup lang="ts">
+import { ANDROID_APK_URL, isAndroidApp } from '../platform/android'
+
 defineEmits<{ (event: 'close'): void }>()
+const inAndroidApp = isAndroidApp()
 
 const shortcuts: { keys: string; action: string }[] = [
   { keys: 'Space', action: 'Play / pause' },
@@ -92,40 +95,79 @@ const shortcuts: { keys: string; action: string }[] = [
       </section>
 
       <section>
-        <h3>VR & spheres</h3>
+        <h3>WebXR 6DoF tracking &amp; physical locomotion</h3>
         <p class="muted small">
-          The <strong>VR</strong> button opens the scene in an immersive WebXR session when the browser has a headset;
-          otherwise the button is disabled and says why. Entering VR puts the camera on a rig over the tree and brings
-          the scene close; files and folders are already real 3D spheres, so they keep their depth in stereo.
-          Leaving the session (or taking the headset off) restores the exact view you had.
+          <strong>Enter VR</strong> (or the <strong>VR</strong> toolbar button) opens an <code>immersive-vr</code>
+          session when the browser and device support it; <strong>Enter XR AR</strong> opens <code>immersive-ar</code>
+          when that mode is available. Unsupported modes stay visibly disabled with an explanation, and WebXR is not
+          required for the desktop page, mouse, touch, keyboard, gamepad or gyroscope controls. While an XR session
+          runs, native WebXR owns the headset pose: the gyroscope and gamepad camera controller is suspended and the
+          exact previous desktop camera and control state is restored when the session ends.
         </p>
         <p class="muted small">
-          Inside the session the <strong>whole interface travels with you</strong>: one WebGL-rendered plane placed
-          centred in front of the headset carries the header, the stage cards (commit, stats and overview minimap), the
-          footer timeline and transport, and the <strong>Activity</strong>, <strong>Authors</strong>,
-          <strong>Settings</strong>, <strong>Help</strong> and <strong>Warnings</strong> pages. Its centre is
-          transparent, so the tree stays visible through the middle of the screen.
+          Inside the session the <strong>whole interface travels with you</strong> as one WebGL-rendered canvas plane:
+          header, commit/stats/overview cards, footer timeline and transport, plus Activity, Authors, Settings, Help,
+          Warnings and an XR Settings tab. Its centre is transparent so the tree stays visible, and gaze+dwell (rest
+          the reticle for 2 seconds) activates controls. The Settings → Camera panel on the desktop exposes the same
+          tracking status, movement settings and calibration controls.
         </p>
         <p class="muted small">
-          Three camera views are available from the menu and the desktop toolbar: <strong>Origin</strong> (close to
-          the scene origin, looking at the scene), <strong>Top</strong> (straight down over the whole scene) and
-          <strong>Gource</strong> (the Gource view raised, watching the recent activity). Your head adds look-around
-          in all three, and <strong>Settings → Camera → View height</strong> (default 4 m) sets how high Top and
-          Gource sit. <strong>Zoom + / −</strong>, next to the view buttons, dolly the camera along its own view
-          direction. The scene keeps the up it was calibrated with, so rolling your head no longer tilts it. The
-          menu translates with the camera whenever it moves, but is never rotated.
+          <strong>Physical movement is real 6DoF.</strong> The WebXR viewer pose supplies head position (X, Y, Z) and
+          full orientation (pitch, yaw and roll) every frame; Gource converts that Y-up pose into its Z-up tabletop
+          and moves the separate player rig, never the headset's local pose. At the default 1:1 movement scale, walking
+          physically moves you through the scene. <strong>Physical movement sensitivity</strong> and
+          <strong>virtual movement scale</strong> multiply the tracked displacement (default 1× each); changing them
+          mid-session rebases around the current pose so the view never jumps. <strong>Recalibrate position</strong>
+          re-anchors the tracking origin without moving the view; <strong>Reset / recenter view</strong> returns the
+          player anchor to the selected Origin/Gource/Top preset and faces the repository. Reference-space reset
+          events and tracking loss are handled by re-anchoring smoothly; tracking status shows Ready, Session starting,
+          Tracking, Tracking limited (orientation-only devices), Tracking lost, Recovering and Session ended.
         </p>
         <p class="muted small">
-          It is driven by <strong>gaze</strong>: the circular crosshair at the centre of your view activates whatever
-          it rests on for <strong>two seconds</strong>, the ring filling as it waits and the hovered control lighting
-          up; looking away resets it, so nothing fires by accident. The strip seeks, the buttons step, toggle and
-          cycle, and the Settings tabs expose visual, camera, filter, music and data controls.
+          <strong>Play-area boundaries:</strong> if the platform exposes WebXR <code>bounded-floor</code> bounds they
+          are read and drawn around the floor with a configurable warning distance. If bounded bounds are unavailable,
+          the optional boundary is an explicitly <em>user-defined virtual radius</em>, not an operating-system guardian.
+          The boundary turns amber when approaching and red when outside. Gource never integrates accelerometer data
+          or fabricates tracking; devices that report orientation-only poses are labelled as limited.
         </p>
         <p class="muted small">
-          <strong>Recenter</strong> only moves the menu: it comes back centred in front of you and the camera is left
-          alone, so it keeps watching the action. Pulling the XR trigger, tapping the mirrored screen on the
-          desktop, or gazing at a <strong>Recenter</strong> button all do the same thing. <strong>Exit VR</strong> (or
-          taking the headset off) restores the exact view you had.
+          <strong>Origin, Gource and Top</strong> are player-anchor presets: selecting one repositions the player and
+          yaw to a useful exploration spot (Top uses the Top preset height), after which physical walking remains in
+          control. <strong>Zoom + / −</strong> dollies the player anchor along the current view direction. The
+          <strong>Recenter</strong> button/trigger moves the floating menu back in front of you without moving the
+          camera. Exiting restores the exact desktop camera, clipping planes and transforms.
+        </p>
+      </section>
+
+      <section>
+        <h3>AR mode (page &amp; XR)</h3>
+        <p class="muted small">
+          The <strong>AR</strong> button turns on page AR: the browser asks for the rear camera and shows the
+          transparent scene over the live camera feed on a phone or laptop. On devices with WebXR AR support,
+          <strong>XR AR</strong> starts an <code>immersive-ar</code> passthrough session with native WebXR viewer
+          tracking and the same 6DoF locomotion, play-area boundary and in-scene gaze UI as VR; the
+          <strong>AR / VR</strong> header button switches modes when the device supports both. Page AR requires
+          <code>getUserMedia</code> and a secure context; WebXR AR support is device and browser specific. Exports and
+          live recordings always keep the normal opaque backdrop.
+        </p>
+      </section>
+
+      <section>
+        <h3>Android app</h3>
+        <p class="muted small">
+          The signed Android app bundles this exact web build offline at a secure local origin. Native bridges add
+          Android rotation-vector gyroscope streaming for the existing head-tracking camera mode, runtime camera and
+          microphone permissions (page AR and microphone music source), the Android document picker for MP3 uploads,
+          chunked saving of exported WebM/MP4 videos into Downloads, clipboard paste for tokens, immersive fullscreen
+          and hardware Back handling. Touch orbit, pan, zoom, playback, filters, music and export work as on the web.
+          WebXR immersive VR/AR sessions are not exposed by Android WebView; the app shows that status honestly and
+          keeps page AR, 3D exploration and rotation-vector head tracking available (use Chrome on Android for WebXR
+          AR on supported devices).
+        </p>
+        <p v-if="!inAndroidApp" class="muted small">
+          <a class="btn small primary" :href="ANDROID_APK_URL" target="_blank" rel="noreferrer noopener">
+            ⬇ Download Android APK
+          </a>
         </p>
       </section>
 
@@ -144,7 +186,9 @@ const shortcuts: { keys: string; action: string }[] = [
       <section>
         <h3>Music & microphone</h3>
         <p class="muted small">
-          Settings → Music loads an MP3 and can switch on the audio-reactive visuals. The track is analysed once
+          Settings → Music loads an MP3 and sets the animation length to the exact duration of the track (the
+          timeline is stretched or compressed to match, and clearing the track restores the pacing-derived length),
+          and can switch on the audio-reactive visuals. The track is analysed once
           (bass, low mids, midrange, the vocal range and short clap transients), so the same performance drives
           live playback and the exported video: bass rotates the plasma's hue, claps cycle and flash the file
           colours, low mids pulse the folder spheres, the midrange brightens the branches, and the vocal range makes
@@ -213,7 +257,7 @@ const shortcuts: { keys: string; action: string }[] = [
           still there for capturing manual camera moves in real time.
         </p>
         <p class="muted small">
-          A background MP3 loaded in Settings → Music is looped under the animation and included in both export
+          A background MP3 loaded in Settings → Music sets the animation length and is included in both export
           modes. The fade-out ends with the final animation frame, and the exported audio is rendered to the exact
           video length: Opus for WebM, AAC for MP4. If the browser lacks the audio encoder for the chosen container,
           export stops with an explanation — choose WebM or remove the track. Live capture adds the music when the

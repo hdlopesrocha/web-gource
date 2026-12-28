@@ -6,7 +6,7 @@ import { OrbitCamera, type CameraOptions } from '../render/camera'
 import { CameraControls } from './controls'
 import { nextPlaybackSpeed } from './speeds'
 import { SceneRenderer, type RendererSettings } from '../render/renderer'
-import { XrSession, type XrCameraView } from '../render/xr'
+import { XrSession, type XrCameraView, type XrFrameLike, type XrMode, type XrRendererLike } from '../render/xr'
 import { createDwellState, dwell, dwellProgress, XrReticle } from '../render/xr-ui'
 import {
   XR_SCREEN_CANVAS_HEIGHT,
@@ -121,6 +121,14 @@ export type XrEngineCommand =
   | { kind: 'adjustZoom'; delta: number }
   | { kind: 'clearMusic' }
   | { kind: 'cancelLoad' }
+  | { kind: 'switchXrMode'; mode: XrMode }
+  | { kind: 'recalibrateXr' }
+  | { kind: 'recenterXrView' }
+  | { kind: 'adjustXrMovementScale'; delta: number }
+  | { kind: 'adjustXrMovementSensitivity'; delta: number }
+  | { kind: 'toggleXrBoundary' }
+  | { kind: 'adjustXrBoundaryRadius'; delta: number }
+  | { kind: 'adjustXrBoundaryMargin'; delta: number }
 
 export const DEFAULT_CAMERA_OPTIONS: CameraOptions = {
   followActivity: true,
@@ -181,6 +189,12 @@ export class Engine {
   private audioLevels: AudioLevelsProvider | null = null
   /** Immersive WebXR session, created on first use. */
   private xr: XrSession | null = null
+  /** Active WebXR mode mirrored for the background state. */
+  private xrMode: XrMode | null = null
+  /** True while page camera AR mode is active. */
+  private pageAr = false
+  /** Export/recording temporarily forces the normal opaque backdrop. */
+  private opaqueCapture = false
   /** Rig group the camera is parented to while an XR session runs. */
   private readonly xrRig = new THREE.Group()
   /** Complete in-scene UI, alive only while presenting. */
@@ -526,11 +540,17 @@ export class Engine {
   }
 
   setScheduleOptions(options: Partial<ScheduleOptions>): void {
-    const ratio = this.schedule.duration > 0 ? this.simTime / this.schedule.duration : 0
+    const previousDuration = this.schedule.duration
+    const ratio = previousDuration > 0 ? this.simTime / previousDuration : 0
+    const atEnd = previousDuration > 0 && this.simTime >= previousDuration - 0.001
     this.schedule = buildSchedule(this.timeline.commits, options)
     this.sim.scheduleTime = (index) => this.scheduleTime(index)
-    const index = this.schedule.indexAt(ratio * this.schedule.duration)
+    // Keep the same relative position when the timeline is stretched to a
+    // track (or back to the pacing-derived length).
+    this.simTime = atEnd ? this.schedule.duration : ratio * this.schedule.duration
+    const index = this.schedule.indexAt(this.simTime)
     this.sim.seek(index)
+    this.renderer.clearEffects()
     this.renderer.requestFullSync()
     this.timelineVersion += 1
     this.emitHud(true)
@@ -567,9 +587,29 @@ export class Engine {
    * Immersive WebXR
    * ------------------------------------------------------------------ */
 
-  /** True while an immersive VR session is running. */
+  /** True while an immersive VR or AR session is running. */
   get vrActive(): boolean {
     return this.xr?.active ?? false
+  }
+
+  /** Active XR mode, or null outside a session. */
+  get activeXrMode(): XrMode | null {
+    return this.xr?.mode ?? null
+  }
+
+  /** Turn page AR (camera behind the transparent scene) on or off. */
+  setPageAr(enabled: boolean): void {
+    this.pageAr = Boolean(enabled)
+    this.syncBackground()
+  }
+
+  get pageArActive(): boolean {
+    return this.pageAr
+  }
+
+  private syncBackground(): void {
+    const transparent = !this.opaqueCapture && (this.pageAr || this.xrMode === 'ar')
+    this.renderer.setTransparentBackground(transparent)
   }
 
   /**
@@ -582,13 +622,31 @@ export class Engine {
    * parallax in stereo.
    */
   async toggleVr(): Promise<void> {
+    await this.toggleXr('vr')
+  }
+
+  /**
+   * Enter or leave an immersive AR passthrough session.
+   *
+   * AR uses the same in-scene UI and camera views as VR, but the renderer clears
+   * to transparent and hides its gradient backdrop so the headset's real-world
+   * passthrough shows behind the repository tree.
+   */
+  async toggleXrAr(): Promise<void> {
+    await this.toggleXr('ar')
+  }
+
+  /** Toggle or switch between immersive VR and AR. */
+  async toggleXr(mode: XrMode): Promise<void> {
     const xr = this.ensureXr()
     if (xr.active) {
+      const current = xr.mode
       await xr.exit()
       this.destroyXrUi()
-    } else {
-      await xr.enter()
+      // Clicking the active mode leaves it; clicking the other one switches.
+      if (current === mode) return
     }
+    await xr.enter(mode)
   }
 
   private ensureXr(): XrSession {
@@ -596,7 +654,7 @@ export class Engine {
       this.xrRig.name = 'xr-rig'
       this.renderer.scene.add(this.xrRig)
       this.xr = new XrSession({
-        renderer: this.renderer.webgl,
+        renderer: this.renderer.webgl as unknown as XrRendererLike,
         framing: {
           rig: this.xrRig,
           scene: this.renderer.scene,
@@ -607,6 +665,16 @@ export class Engine {
         onSelect: () => this.recenterVr(),
         viewHeight: () => store.settings.xrViewHeight,
         viewZoom: () => store.settings.xrViewZoom,
+        view: () => store.ui.xrCameraView,
+        movementScale: () => store.settings.xrMovementScale,
+        movementSensitivity: () => store.settings.xrMovementSensitivity,
+        showBoundary: () => store.settings.xrShowBoundary,
+        virtualBoundaryRadius: () => store.settings.xrBoundaryRadius,
+        boundaryWarningMargin: () => store.settings.xrBoundaryMargin,
+        onModeChange: (mode) => {
+          this.xrMode = mode
+          this.syncBackground()
+        },
       })
     }
     return this.xr
@@ -615,6 +683,30 @@ export class Engine {
   /* ------------------------------------------------------------------ *
    * Complete in-scene UI and gaze
    * ------------------------------------------------------------------ */
+
+  /** Dolly the player rig along the current view direction. */
+  dollyXr(distance: number): void {
+    const xr = this.xr
+    if (!xr?.active) return
+    xr.dolly(distance)
+  }
+
+  /** Recalibrate the physical locomotion origin to the current headset pose. */
+  recalibrateXr(): void {
+    const xr = this.xr
+    if (!xr?.active) return
+    xr.recalibrate()
+  }
+
+  /** Reset/recenter the virtual player position to the current view preset. */
+  recenterXrView(): void {
+    const xr = this.xr
+    if (!xr?.active) return
+    xr.recenterView()
+    if (this.xrPanel) this.placeXrScreen()
+    this.xrHovered = null
+    this.resetXrDwell()
+  }
 
   /** Select one of the three VR camera views (also used by the desktop toolbar). */
   setVrView(view: XrCameraView): void {
@@ -842,7 +934,31 @@ export class Engine {
         this.setVrView(action.view)
         break
       case 'exitVr':
-        void this.toggleVr()
+        void (this.xr ? this.toggleXr(this.xr.mode ?? 'vr') : this.toggleVr())
+        break
+      case 'switchXrMode':
+        this.onXrScreenCommand?.({ kind: 'switchXrMode', mode: action.mode })
+        break
+      case 'recalibrateXr':
+        this.recalibrateXr()
+        break
+      case 'recenterXrView':
+        this.recenterXrView()
+        break
+      case 'adjustXrMovementScale':
+        this.onXrScreenCommand?.({ kind: 'adjustXrMovementScale', delta: action.delta })
+        break
+      case 'adjustXrMovementSensitivity':
+        this.onXrScreenCommand?.({ kind: 'adjustXrMovementSensitivity', delta: action.delta })
+        break
+      case 'toggleXrBoundary':
+        this.onXrScreenCommand?.({ kind: 'toggleXrBoundary' })
+        break
+      case 'adjustXrBoundaryRadius':
+        this.onXrScreenCommand?.({ kind: 'adjustXrBoundaryRadius', delta: action.delta })
+        break
+      case 'adjustXrBoundaryMargin':
+        this.onXrScreenCommand?.({ kind: 'adjustXrBoundaryMargin', delta: action.delta })
         break
       case 'toggleMinimap':
         this.xrMinimapVisible = !this.xrMinimapVisible
@@ -921,6 +1037,11 @@ export class Engine {
       fileColorMode: settings.fileColorMode,
       xrViewHeight: settings.xrViewHeight,
       xrViewZoom: settings.xrViewZoom,
+      xrMovementScale: settings.xrMovementScale,
+      xrMovementSensitivity: settings.xrMovementSensitivity,
+      xrShowBoundary: settings.xrShowBoundary,
+      xrBoundaryRadius: settings.xrBoundaryRadius,
+      xrBoundaryMargin: settings.xrBoundaryMargin,
     }
   }
 
@@ -1037,6 +1158,8 @@ export class Engine {
       view: this.xrView,
       settingsTab: this.xrSettingsTab,
       cameraView: this.xr?.view ?? store.ui.xrCameraView,
+      xrMode: this.xr?.mode ?? 'vr',
+      capabilities: { vr: store.ui.xrSupported, ar: store.ui.xrArSupported },
       hovered: this.xrHovered,
       repoLabel: multi ? `${projects.length} repositories` : timeline.repo.fullName,
       repoTitle: timeline.repo.fullName,
@@ -1057,6 +1180,16 @@ export class Engine {
       },
       warnings: [...store.warnings],
       xrError: store.ui.xrError,
+      tracking: {
+        state: store.ui.xrTracking,
+        message: store.ui.xrTrackingMessage,
+        referenceSpace: store.ui.xrReferenceSpace,
+        calibrated: store.ui.xrCalibrated,
+        boundedFloor: store.ui.xrHasBoundedFloor,
+        boundarySource: store.ui.xrBoundarySource,
+        boundaryWarning: store.ui.xrBoundaryWarning,
+        boundaryDistance: store.ui.xrBoundaryDistance,
+      },
       recording,
       info: this.xrInfoModel(),
       stats: {
@@ -1094,6 +1227,7 @@ export class Engine {
         source: store.music.source,
         volume: store.music.volume,
         reactive: store.settings.audioReactive,
+        duration: store.music.duration,
       },
       drawMinimap: (ctx, x, y, size) => {
         ctx.save()
@@ -1165,9 +1299,9 @@ export class Engine {
     this.renderer.webgl.setAnimationLoop(this.frame)
   }
 
-  private frame = (now: number): void => {
+  private frame = (now: number, xrFrame?: unknown): void => {
     if (!this.running || this.disposed) return
-    this.tick(now)
+    this.tick(now, xrFrame as XrFrameLike | undefined)
   }
 
   stop(): void {
@@ -1184,7 +1318,7 @@ export class Engine {
     this.renderer.render(this.rig.camera)
   }
 
-  private tick(now: number): void {
+  private tick(now: number, xrFrame?: XrFrameLike): void {
     const wallDt = Math.min(0.25, Math.max(0, (now - this.lastFrameMs) / 1000))
     this.lastFrameMs = now
     const clock = now * 0.001
@@ -1215,26 +1349,23 @@ export class Engine {
 
     const focus = this.sim.recentActivityCenter(4) ?? this.sim.authorCentroid()
     const bounds = this.boundsCache(clock)
-    // A gamepad or the gyroscope takes the camera before the automatic framing
-    // runs, so flying the view is never fought by the follow behaviour.
-    this.controls.update(simDt, this.rig, this.cameraOptions)
-    this.rig.update(simDt, this.cameraOptions, focus, bounds)
-    // three refreshes the XR camera inside render(); doing it before the scene
-    // update gives this frame's camera-facing layers, gaze and panel the current
-    // headset pose instead of the previous frame's.
-    if (this.renderer.webgl.xr.isPresenting) {
-      // The gource view watches the damped focus of recent activity, mapped
-      // from the tree's own frame into scene coordinates.
+    const presenting = this.renderer.webgl.xr.isPresenting
+    if (presenting) {
+      // WebXR owns the camera for the whole session: the existing desktop
+      // gamepad/gyroscope controller must not compete with tracked poses.
+      // Update the separate player rig from the current XRFrame, then let
+      // Three pose the camera's local transform from the headset.
+      this.xr?.updateTracking(xrFrame ?? null, simDt)
       this.renderer.world.updateMatrixWorld(true)
-      this.xrFocus.copy(this.rig.focusPoint).applyMatrix4(this.renderer.world.matrixWorld)
+      if (focus) this.xrFocus.set(focus.x, focus.y, 0).applyMatrix4(this.renderer.world.matrixWorld)
+      else this.xrFocus.copy(this.rig.focusPoint).applyMatrix4(this.renderer.world.matrixWorld)
       this.xr?.setFollowTarget(this.xrFocus)
       this.renderer.webgl.xr.updateCamera(this.rig.camera)
-      // The first pose anchors the head reference. Then apply the camera pose;
-      // it can move the rig, so re-pose the XR camera before the panel and
-      // reticle update.
-      const fitted = this.xr?.fitCameraHeight() ?? false
-      const posed = this.xr?.applyCameraPose() ?? false
-      if (fitted || posed) this.renderer.webgl.xr.updateCamera(this.rig.camera)
+    } else {
+      // A gamepad or the gyroscope takes the camera before the automatic
+      // framing runs, so flying the view is never fought by follow behaviour.
+      this.controls.update(simDt, this.rig, this.cameraOptions)
+      this.rig.update(simDt, this.cameraOptions, focus, bounds)
     }
     const audio = this.audioLevels?.('live', this.simTime) ?? null
 
@@ -1449,6 +1580,8 @@ export class Engine {
 
   beginOfflineExport(width: number, height: number): void {
     this.pause()
+    this.opaqueCapture = true
+    this.syncBackground()
     this.exportSize = { width, height }
     this.overlay = null
     this.sim.reset()
@@ -1470,6 +1603,8 @@ export class Engine {
   /** Restore responsive sizing and the pre-export position. */
   endOfflineExport(restoreTime: number): void {
     this.overlay = null
+    this.opaqueCapture = false
+    this.syncBackground()
     this.clearFixedSize()
     this.seek(Math.max(0, Math.min(this.schedule.duration, restoreTime)))
     this.boundsCacheTime = -Infinity
@@ -1525,6 +1660,8 @@ export class Engine {
    * playback speed, so the video matches what is on screen.
    */
   beginRecording(fps: number, width: number, height: number): void {
+    this.opaqueCapture = true
+    this.syncBackground()
     this.recording = { fps, frames: 0, width, height }
   }
 
@@ -1536,6 +1673,8 @@ export class Engine {
 
   endRecording(): void {
     this.recording = null
+    this.opaqueCapture = false
+    this.syncBackground()
   }
 
   get recordedFrames(): number {

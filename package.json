@@ -14,7 +14,12 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:api": "vitest run --config vitest.api.config.ts",
-    "deploy": "bash scripts/deploy-gh-pages.sh"
+    "deploy": "bash scripts/deploy-gh-pages.sh",
+    "android:build": "npm run build && cd android && ./gradlew assembleDebug -PskipWebBuild",
+    "android:release": "npm run build && cd android && ./gradlew assembleRelease -PskipWebBuild",
+    "android:test": "npm run build && cd android && ./gradlew testDebugUnitTest -PskipWebBuild",
+    "android:install": "adb install -r android/app/build/outputs/apk/debug/app-debug.apk",
+    "android:apk": "bash scripts/build-android-apk.sh"
   },
   "dependencies": {
     "three": "^0.180.0",

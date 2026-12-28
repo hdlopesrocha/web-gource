@@ -32,6 +32,13 @@ export interface ScheduleOptions {
   idleBudget: number
   /** Extra simulated seconds appended after the last commit. */
   tail: number
+  /**
+   * When positive, the whole schedule is stretched or compressed so the
+   * animation lasts exactly this many simulated seconds (for example an
+   * uploaded MP3's duration). Events keep their relative timing and the tail
+   * shrinks or grows proportionally.
+   */
+  targetDuration?: number
 }
 
 export const DEFAULT_SCHEDULE_OPTIONS: ScheduleOptions = {
@@ -40,6 +47,7 @@ export const DEFAULT_SCHEDULE_OPTIONS: ScheduleOptions = {
   maxGapSeconds: 12,
   idleBudget: 240,
   tail: 2.4,
+  targetDuration: undefined,
 }
 
 const DAY_SECONDS = 86_400
@@ -82,7 +90,11 @@ export function buildSchedule(
 ): Schedule {
   const options: ScheduleOptions = { ...DEFAULT_SCHEDULE_OPTIONS, ...(previous?.options ?? {}), ...overrides }
   const count = commits.length
+  const targetDuration = normaliseTargetDuration(options.targetDuration)
+  // A target duration rescales every event whenever the history changes, so
+  // the prefix-reuse shortcut only applies to the unconstrained schedule.
   const canExtend =
+    targetDuration === 0 &&
     previous !== undefined &&
     previous.count > 0 &&
     count > previous.count &&
@@ -118,8 +130,19 @@ export function buildSchedule(
     times[index] = t
   }
 
-  const duration = count > 0 ? t + options.tail : 0
+  let duration = count > 0 ? t + options.tail : 0
+  if (targetDuration > 0 && count > 0 && duration > 0) {
+    const scale = targetDuration / duration
+    for (let index = 0; index < count; index += 1) times[index] *= scale
+    duration = targetDuration
+    idleUsed = Math.min(options.idleBudget, idleUsed * scale)
+  }
   return makeSchedule(options, times, realTimes, duration, count, idleUsed)
+}
+
+function normaliseTargetDuration(value: number | undefined): number {
+  if (value === undefined || !Number.isFinite(value) || value <= 0) return 0
+  return value
 }
 
 function samePrefix(commits: readonly TimelineCommit[], previous: Schedule, length: number): boolean {

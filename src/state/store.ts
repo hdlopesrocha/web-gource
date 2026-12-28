@@ -8,6 +8,16 @@ import type { RecordingProgress } from '../engine/recorder'
 import { listProviderDescriptors } from '../git/providers'
 
 export type ViewName = 'landing' | 'stage'
+/** Native WebXR tracking lifecycle shown by the XR UI. */
+export type XrTrackingState =
+  | 'unavailable'
+  | 'ready'
+  | 'starting'
+  | 'tracking'
+  | 'limited'
+  | 'lost'
+  | 'recovering'
+  | 'ended'
 export type PacingPreset = 'compact' | 'balanced' | 'relaxed'
 export type PacingMode = PacingPreset | 'custom'
 
@@ -146,7 +156,7 @@ export interface MusicSettings {
   source: 'file' | 'microphone'
   /** File name of the loaded track; null when no track is loaded. */
   fileName: string | null
-  /** Duration of one loop of the track in seconds. */
+  /** Duration of the loaded track (and the matched animation) in seconds. */
   duration: number
   /** Playback and export volume, 0…1. */
   volume: number
@@ -174,12 +184,38 @@ export interface UiState {
   authorsOpen: boolean
   minimapVisible: boolean
   timelineOpen: boolean
-  /** True when the browser exposes an immersive WebXR device. */
+  /** True when the browser exposes an immersive WebXR VR device. */
   xrSupported: boolean
-  /** True while an immersive WebXR session is running. */
+  /** True when the browser exposes WebXR immersive-ar passthrough. */
+  xrArSupported: boolean
+  /** True while an immersive WebXR session is running (VR or AR). */
   xrActive: boolean
-  /** Last WebXR failure, shown next to the VR button. */
+  /** Active WebXR mode while presenting; null outside a session. */
+  xrMode: 'vr' | 'ar' | null
+  /** Last WebXR failure, shown next to the XR buttons. */
   xrError: string | null
+  /** Current native WebXR tracking state. */
+  xrTracking: XrTrackingState
+  /** Human-readable tracking/reference-space detail. */
+  xrTrackingMessage: string
+  /** Reference space type chosen for the active session. */
+  xrReferenceSpace: string | null
+  /** True once a physical tracking origin has been calibrated. */
+  xrCalibrated: boolean
+  /** Whether real WebXR bounded-floor bounds are available. */
+  xrHasBoundedFloor: boolean
+  /** Active play-area boundary source. */
+  xrBoundarySource: 'bounded-floor' | 'virtual' | 'none'
+  /** Boundary proximity warning. */
+  xrBoundaryWarning: 'none' | 'near' | 'outside'
+  /** Distance in metres to the nearest boundary edge, when available. */
+  xrBoundaryDistance: number | null
+  /** True when the browser exposes a camera for page AR mode. */
+  arSupported: boolean
+  /** True while the page AR camera background is active. */
+  arActive: boolean
+  /** Last page AR failure, shown on the stage. */
+  arError: string | null
   /** Selected VR camera view, shared by the headset menu and the desktop toolbar. */
   xrCameraView: 'origin' | 'top' | 'gource'
   /** True while a gamepad the browser reports is connected. */
@@ -262,6 +298,16 @@ export interface AppState {
     xrViewHeight: number
     /** Camera dolly along the view direction in VR, in metres. */
     xrViewZoom: number
+    /** Virtual-world movement multiplier (1 = natural 1:1 physical movement). */
+    xrMovementScale: number
+    /** Physical movement sensitivity multiplier (1 = natural). */
+    xrMovementSensitivity: number
+    /** Draw the play-area boundary in the XR scene. */
+    xrShowBoundary: boolean
+    /** Radius in metres of the user-defined virtual boundary (no bounded-floor). */
+    xrBoundaryRadius: number
+    /** Warning distance in metres from the boundary. */
+    xrBoundaryMargin: number
   }
   export: ExportSettings & {
     active: boolean
@@ -367,6 +413,11 @@ const defaultSettings: AppState['settings'] = {
   gyro: false,
   xrViewHeight: 4,
   xrViewZoom: 0,
+  xrMovementScale: 1,
+  xrMovementSensitivity: 1,
+  xrShowBoundary: true,
+  xrBoundaryRadius: 2,
+  xrBoundaryMargin: 0.3,
 }
 
 const defaultLoadOptions: LoadOptions = {
@@ -485,8 +536,21 @@ export const store = reactive<AppState>({
     minimapVisible: true,
     timelineOpen: true,
     xrSupported: false,
+    xrArSupported: false,
     xrActive: false,
+    xrMode: null,
     xrError: null,
+    xrTracking: 'unavailable',
+    xrTrackingMessage: 'WebXR is not available',
+    xrReferenceSpace: null,
+    xrCalibrated: false,
+    xrHasBoundedFloor: false,
+    xrBoundarySource: 'none',
+    xrBoundaryWarning: 'none',
+    xrBoundaryDistance: null,
+    arSupported: false,
+    arActive: false,
+    arError: null,
     xrCameraView: 'gource',
     gamepadConnected: false,
     gyroActive: false,

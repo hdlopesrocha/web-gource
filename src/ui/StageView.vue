@@ -11,9 +11,12 @@ import MinimapPanel from './MinimapPanel.vue'
 import { loadingPercent } from '../state/store'
 import { EXPORT_FPS } from '../engine/export/frames'
 import { PLAYBACK_SPEEDS } from '../engine/speeds'
-import { isXrSupported } from '../render/xr'
+import { isArSupported, isXrSupported, XR_TRACKING_LABELS } from '../render/xr'
+import { isPageArSupported } from '../render/ar'
+import { androidIsFullscreen, androidSetFullscreen, hasAndroidBridge } from '../platform/android'
 
 const canvas = ref<HTMLCanvasElement | null>(null)
+const arVideo = ref<HTMLVideoElement | null>(null)
 const container = ref<HTMLDivElement | null>(null)
 const warningsOpen = ref(false)
 const fullscreen = ref(false)
@@ -41,7 +44,27 @@ const providers = computed(() => [...new Set(repos.value.map((entry) => entry.pr
  */
 const vrTitle = computed(() => {
   if (!store.ui.xrSupported) return 'Immersive VR needs a WebXR headset and a browser that supports it (Chrome/Edge on desktop, or a standalone headset browser)'
+  if (store.ui.xrActive && store.ui.xrMode === 'ar') return 'Switch from AR to immersive VR'
   return store.ui.xrActive ? 'Leave the immersive VR session' : 'View the scene in VR (WebXR)'
+})
+
+const arTitle = computed(() => {
+  if (!store.ui.arSupported) return 'AR mode overlays the scene on your camera; this browser does not expose camera capture'
+  return store.ui.arActive ? 'Leave AR mode and release the camera' : 'AR mode: view the scene over your camera'
+})
+
+const xrTrackingLabel = computed(() => XR_TRACKING_LABELS[store.ui.xrTracking])
+const xrBoundaryNotice = computed(() => {
+  if (!store.ui.xrActive) return ''
+  if (store.ui.xrBoundaryWarning === 'outside') return 'Outside the play-area boundary — step back inside'
+  if (store.ui.xrBoundaryWarning === 'near') return 'Approaching the play-area boundary'
+  return ''
+})
+
+const xrArTitle = computed(() => {
+  if (!store.ui.xrArSupported) return 'WebXR AR (camera passthrough) needs an AR-capable device and browser'
+  if (store.ui.xrActive && store.ui.xrMode === 'ar') return 'Leave the immersive AR session'
+  return store.ui.xrActive ? 'Switch from VR to immersive AR passthrough' : 'View the scene in AR passthrough (WebXR)'
 })
 
 const summary = computed(() => {
@@ -59,6 +82,12 @@ const summary = computed(() => {
 })
 
 function toggleFullscreen(): void {
+  if (hasAndroidBridge()) {
+    const next = !fullscreen.value
+    const result = androidSetFullscreen(next)
+    if (result !== null) fullscreen.value = result
+    return
+  }
   if (!document.fullscreenElement) {
     void document.documentElement.requestFullscreen().then(() => (fullscreen.value = true)).catch(() => undefined)
   } else {
@@ -176,13 +205,27 @@ function onViewportPointerUp(event: PointerEvent): void {
 watch(canvas, (element) => {
   if (element && container.value) controller.attach(element, container.value)
 })
+watch(arVideo, (element) => {
+  controller.setArVideo(element)
+})
 onMounted(() => {
   window.addEventListener('keydown', onKeydown)
   document.addEventListener('fullscreenchange', onFullscreenChange)
   if (canvas.value && container.value) controller.attach(canvas.value, container.value)
+  controller.setArVideo(arVideo.value)
+  if (hasAndroidBridge()) fullscreen.value = androidIsFullscreen()
+  store.ui.arSupported = isPageArSupported()
   // Detected once per mount: the answer does not change while the page lives.
-  void isXrSupported().then((supported) => {
-    store.ui.xrSupported = supported
+  void Promise.all([isXrSupported(), isArSupported()]).then(([vr, ar]) => {
+    store.ui.xrSupported = vr
+    store.ui.xrArSupported = ar
+    if (!store.ui.xrActive) {
+      const available = vr || ar
+      store.ui.xrTracking = available ? 'ready' : 'unavailable'
+      store.ui.xrTrackingMessage = available
+        ? `${vr ? 'VR' : ''}${vr && ar ? ' + ' : ''}${ar ? 'AR' : ''} supported`
+        : 'WebXR is not available in this browser'
+    }
   })
 })
 
@@ -197,10 +240,12 @@ onBeforeUnmount(() => {
 <template>
   <div class="stage" :class="{ 'recording-active': store.recording.active }">
     <div ref="container" class="viewport" @pointerdown="onViewportPointerDown" @pointerup="onViewportPointerUp">
+      <video ref="arVideo" class="ar-feed" :class="{ active: store.ui.arActive }" autoplay muted playsinline aria-hidden="true" />
       <canvas ref="canvas" class="scene" />
-      <div class="vignette" aria-hidden="true" />
-      <div v-if="store.ui.xrActive || store.ui.gyroActive || store.ui.gamepadConnected" class="controls-hint panel">
-        <template v-if="store.ui.xrActive">VR · gaze to select · trigger or click recenters</template>
+      <div class="vignette" :class="{ ar: store.ui.arActive }" aria-hidden="true" />
+      <div v-if="store.ui.xrActive || store.ui.arActive || store.ui.gyroActive || store.ui.gamepadConnected" class="controls-hint panel">
+        <template v-if="store.ui.xrActive">{{ store.ui.xrMode === 'ar' ? 'AR' : 'VR' }} · {{ xrTrackingLabel }} · gaze to select · trigger or click recenters</template>
+        <template v-else-if="store.ui.arActive">AR · camera passthrough</template>
         <template v-else-if="store.ui.gyroActive">Head tracking · click to recalibrate</template>
         <template v-else>Gamepad connected</template>
       </div>
@@ -251,13 +296,51 @@ onBeforeUnmount(() => {
           </button>
           <button
             class="btn ghost small"
-            :class="{ active: store.ui.xrActive }"
+            :class="{ active: store.ui.arActive }"
+            type="button"
+            :disabled="!store.ui.arSupported"
+            :title="arTitle"
+            @click="controller.toggleAr()"
+          >
+            {{ store.ui.arActive ? 'Exit AR' : 'AR' }}
+          </button>
+          <button
+            class="btn ghost small"
+            :class="{ active: store.ui.xrActive && store.ui.xrMode === 'vr' }"
             type="button"
             :disabled="!store.ui.xrSupported"
             :title="vrTitle"
             @click="controller.toggleVr()"
           >
-            {{ store.ui.xrActive ? 'Exit VR' : 'VR' }}
+            {{ store.ui.xrActive && store.ui.xrMode === 'vr' ? 'Exit VR' : 'VR' }}
+          </button>
+          <button
+            class="btn ghost small"
+            :class="{ active: store.ui.xrActive && store.ui.xrMode === 'ar' }"
+            type="button"
+            :disabled="!store.ui.xrArSupported"
+            :title="xrArTitle"
+            @click="controller.toggleXrAr()"
+          >
+            {{ store.ui.xrActive && store.ui.xrMode === 'ar' ? 'Exit XR AR' : 'XR AR' }}
+          </button>
+          <button
+            v-if="store.ui.xrActive"
+            class="btn ghost small"
+            type="button"
+            title="Recalibrate the locomotion origin to the current headset pose without moving the view"
+            @click="controller.recalibrateXr()"
+          >
+            Recalibrate
+          </button>
+          <button
+            v-if="store.ui.xrActive"
+            class="btn ghost small"
+            type="button"
+            title="Reset/recenter the virtual player position to the current view preset"
+            @click="controller.recenterXrView()"
+          >
+            Reset view
           </button>
           <button
             class="btn ghost small"
@@ -365,6 +448,17 @@ onBeforeUnmount(() => {
           <span class="grow">{{ store.ui.xrError }}</span>
           <button class="btn ghost small" type="button" title="Dismiss" @click="store.ui.xrError = null">✕</button>
         </div>
+
+        <div v-if="store.ui.arError" class="xr-error ar-error panel">
+          <span class="warn-icon">!</span>
+          <span class="grow">{{ store.ui.arError }}</span>
+          <button class="btn ghost small" type="button" title="Dismiss" @click="store.ui.arError = null">✕</button>
+        </div>
+
+        <div v-if="xrBoundaryNotice" class="xr-error boundary-warning panel">
+          <span class="warn-icon">!</span>
+          <span class="grow">{{ xrBoundaryNotice }}</span>
+        </div>
       </div>
     </div>
 
@@ -403,10 +497,31 @@ onBeforeUnmount(() => {
 .viewport {
   position: absolute;
   inset: 0;
+  z-index: 0;
   background: #04060c;
 }
 
+/* Page AR: the live camera feed sits behind the transparent WebGL canvas. */
+.ar-feed {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  background: #000;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.2s ease;
+}
+
+.ar-feed.active {
+  opacity: 1;
+}
+
 .scene {
+  position: relative;
+  z-index: 1;
   display: block;
   width: 100%;
   height: 100%;
@@ -422,8 +537,13 @@ onBeforeUnmount(() => {
 .vignette {
   position: absolute;
   inset: 0;
+  z-index: 2;
   pointer-events: none;
   background: radial-gradient(circle at 50% 50%, transparent 55%, rgba(0, 0, 0, 0.55) 100%);
+}
+
+.vignette.ar {
+  background: radial-gradient(circle at 50% 50%, transparent 70%, rgba(0, 0, 0, 0.28) 100%);
 }
 
 /*

@@ -9,7 +9,17 @@ import { fileRadiusForActivity, fileRadiusForBytes } from '../sim/simulation'
 import { EXPORT_FPS, planFrames } from '../engine/export/frames'
 import { COMMON_IGNORED_FOLDERS, HIDDEN_FOLDER_EXAMPLES, addIgnoredFolder, removeIgnoredFolder } from '../timeline/ignore'
 import { formatBytes as formatExportBytes } from '../engine/recorder'
-import { XR_VIEW_MAX_HEIGHT, XR_VIEW_MIN_HEIGHT } from '../render/xr'
+import { XR_TRACKING_LABELS, XR_VIEW_MAX_HEIGHT, XR_VIEW_MIN_HEIGHT } from '../render/xr'
+import {
+  XR_BOUNDARY_MARGIN_MAX,
+  XR_BOUNDARY_MARGIN_MIN,
+  XR_BOUNDARY_RADIUS_MAX,
+  XR_BOUNDARY_RADIUS_MIN,
+  XR_MOVE_SCALE_MAX,
+  XR_MOVE_SCALE_MIN,
+  XR_MOVE_SENSITIVITY_MAX,
+  XR_MOVE_SENSITIVITY_MIN,
+} from '../render/xr-locomotion'
 import TokenField from './TokenField.vue'
 
 const emit = defineEmits<{ (event: 'close'): void }>()
@@ -69,7 +79,12 @@ const selectedExportCodec = computed(() => store.export.container)
 const exportResolution = computed(() => `${store.recording.width}x${store.recording.height}`)
 
 /** The exact plan the exporter will use, so the UI cannot disagree with it. */
-const exportPlan = computed(() => planFrames(controller.duration(), EXPORT_FPS, playbackSpeed.value))
+const exportPlan = computed(() => {
+  // Read the reactive HUD duration so an uploaded MP3's matched length updates
+  // the frame estimate immediately.
+  const duration = store.hud?.duration ?? controller.duration()
+  return planFrames(duration, EXPORT_FPS, playbackSpeed.value)
+})
 const exportFramesEstimate = computed(() => exportPlan.value.totalFrames)
 
 const exportBitrateLabel = computed(() => {
@@ -93,6 +108,10 @@ function setExportCodec(value: string): void {
 }
 const recording = computed(() => store.recording)
 const settings = computed(() => store.settings)
+const webxrAvailable = computed(
+  () => store.ui.xrActive || store.ui.xrSupported || store.ui.xrArSupported,
+)
+const xrTrackingLabel = computed(() => XR_TRACKING_LABELS[store.ui.xrTracking])
 const progress = computed(() => store.recording.progress)
 const sizeCoverage = computed(() => {
   const stats = store.timelineStats
@@ -155,7 +174,7 @@ const sizeLegend = computed(() => {
           : 0.34
     return {
       label: mode === 'bytes' ? formatBytes(bytes) : `${Math.round(bytes / 40)} lines`,
-      pixels: Math.round(Math.max(6, radius * 14 * store.settings.radiusScale)),
+      pixels: Math.round(Math.max(6, radius * 3.5 * store.settings.radiusScale)),
     }
   })
 })
@@ -167,7 +186,8 @@ const pacingValues = computed(() =>
   }),
 )
 const playbackSpeed = computed(() => store.hud?.speed ?? 1)
-const estimatedDuration = computed(() => controller.duration() / Math.max(0.05, playbackSpeed.value))
+const timelineDuration = computed(() => store.hud?.duration ?? controller.duration())
+const estimatedDuration = computed(() => timelineDuration.value / Math.max(0.05, playbackSpeed.value))
 
 const selectedFormat = computed({
   get: () => recording.value.mimeType,
@@ -280,9 +300,10 @@ onMounted(() => {
             Dynamic layout
           </label>
           <p class="faint note">
-            With the dynamic layout on, files are grouped on rings around their directory (Gource's model): adding a
-            file, or a sphere growing with its size, reflows the rings and pushes neighbouring folders outwards
-            smoothly instead of overlapping them. Turn it off to pin every file to the position derived from its path.
+            With the dynamic layout on, folders and files follow Gource's own physics: fixed 8-unit file rings, square-root
+            folder radii, gravity, parent-edge push, sibling repulsion and overlap forces, run every frame. Adding or
+            deleting a file reflows its rings smoothly. Sphere sizes are visual and do not change the physics. Turn it
+            off to pin every node to the position derived from its path.
           </p>
         </section>
 
@@ -424,9 +445,166 @@ onMounted(() => {
           </p>
         </section>
         <section class="group">
-          <h3>VR view height</h3>
+          <h3>AR mode</h3>
+          <p class="faint note">
+            AR mode places the scene over the live camera feed: page AR uses this device's camera behind a transparent
+            canvas, while WebXR AR uses the headset's passthrough. Use the <strong>AR</strong> button in the top bar for
+            the page overlay and <strong>XR AR</strong> for an immersive AR session; inside VR/AR the header button
+            switches between VR and AR.
+          </p>
+          <button
+            class="btn small"
+            :class="{ active: store.ui.arActive }"
+            type="button"
+            :disabled="!store.ui.arSupported"
+            @click="controller.toggleAr()"
+          >
+            {{ store.ui.arActive ? 'Exit AR mode' : 'Enter AR mode' }}
+          </button>
+          <p v-if="!store.ui.arSupported" class="faint hint">Camera capture is not available in this browser.</p>
+          <p v-if="store.ui.arError" class="faint note warn">{{ store.ui.arError }}</p>
+        </section>
+        <section class="group">
+          <h3>WebXR 6DoF tracking &amp; locomotion</h3>
+          <p v-if="!webxrAvailable" class="faint note">
+            WebXR is not available in this browser or device. The normal mouse, touch, keyboard, gamepad and gyroscope
+            controls keep working; an immersive VR/AR browser and an HTTPS origin are required for tracked sessions.
+          </p>
+          <template v-else>
+            <p class="faint note">
+              Tracking status: <strong>{{ xrTrackingLabel }}</strong>
+              <template v-if="store.ui.xrTrackingMessage"> — {{ store.ui.xrTrackingMessage }}</template>
+            </p>
+            <p class="faint note">
+              Reference space: <span class="mono">{{ store.ui.xrReferenceSpace ?? 'pending' }}</span> ·
+              {{ store.ui.xrCalibrated ? 'origin calibrated' : 'calibration pending' }}
+              <template v-if="store.ui.xrHasBoundedFloor"> · WebXR bounded-floor bounds available</template>
+            </p>
+            <div class="mode-row">
+              <button v-if="store.ui.xrSupported && !store.ui.xrActive" class="btn small" type="button" @click="controller.toggleVr()">
+                Enter VR
+              </button>
+              <button v-if="store.ui.xrArSupported && !store.ui.xrActive" class="btn small" type="button" @click="controller.toggleXrAr()">
+                Enter XR AR
+              </button>
+              <button
+                v-if="store.ui.xrActive"
+                class="btn small danger"
+                type="button"
+                @click="store.ui.xrMode === 'ar' ? controller.toggleXrAr() : controller.toggleVr()"
+              >
+                Exit XR
+              </button>
+            </div>
+            <div class="mode-row">
+              <button
+                class="btn small"
+                type="button"
+                :disabled="!store.ui.xrActive"
+                title="Recalibrate the locomotion origin to the current headset pose without moving the view"
+                @click="controller.recalibrateXr()"
+              >
+                Recalibrate position
+              </button>
+              <button
+                class="btn small"
+                type="button"
+                :disabled="!store.ui.xrActive"
+                title="Reset/recenter the virtual player position to the current view preset"
+                @click="controller.recenterXrView()"
+              >
+                Reset / recenter view
+              </button>
+            </div>
+
+            <div class="field">
+              <label>Physical movement sensitivity · {{ settings.xrMovementSensitivity.toFixed(2) }}×</label>
+              <input
+                type="range"
+                :min="XR_MOVE_SENSITIVITY_MIN"
+                :max="XR_MOVE_SENSITIVITY_MAX"
+                step="0.05"
+                :value="settings.xrMovementSensitivity"
+                @input="update({ xrMovementSensitivity: Number(($event.target as HTMLInputElement).value) })"
+              />
+            </div>
+            <div class="field">
+              <label>Virtual movement scale · {{ settings.xrMovementScale.toFixed(2) }}×</label>
+              <input
+                type="range"
+                :min="XR_MOVE_SCALE_MIN"
+                :max="XR_MOVE_SCALE_MAX"
+                step="0.05"
+                :value="settings.xrMovementScale"
+                @input="update({ xrMovementScale: Number(($event.target as HTMLInputElement).value) })"
+              />
+              <span class="faint hint">
+                Effective physical-to-virtual factor {{ (settings.xrMovementSensitivity * settings.xrMovementScale).toFixed(2) }}×;
+                1× is natural 1:1 movement. Changes are rebased around the current pose so the view never jumps.
+              </span>
+            </div>
+
+            <label class="switch">
+              <input
+                type="checkbox"
+                :checked="settings.xrShowBoundary"
+                @change="update({ xrShowBoundary: ($event.target as HTMLInputElement).checked })"
+              />
+              Show play-area boundary
+            </label>
+            <p v-if="store.ui.xrHasBoundedFloor" class="faint hint">
+              Using the WebXR bounded-floor bounds exposed by the platform ({{ store.ui.xrBoundarySource }}).
+            </p>
+            <template v-else>
+              <p class="faint hint">
+                No WebXR bounded-floor bounds are exposed by this device/session. The boundary below is a
+                <strong>user-defined virtual boundary</strong>, not an operating-system guardian.
+              </p>
+              <div class="field">
+                <label>Virtual boundary radius · {{ settings.xrBoundaryRadius.toFixed(1) }} m</label>
+                <input
+                  type="range"
+                  :min="XR_BOUNDARY_RADIUS_MIN"
+                  :max="XR_BOUNDARY_RADIUS_MAX"
+                  step="0.1"
+                  :value="settings.xrBoundaryRadius"
+                  @input="update({ xrBoundaryRadius: Number(($event.target as HTMLInputElement).value) })"
+                />
+              </div>
+            </template>
+            <div class="field">
+              <label>Boundary warning distance · {{ settings.xrBoundaryMargin.toFixed(2) }} m</label>
+              <input
+                type="range"
+                :min="XR_BOUNDARY_MARGIN_MIN"
+                :max="XR_BOUNDARY_MARGIN_MAX"
+                step="0.05"
+                :value="settings.xrBoundaryMargin"
+                @input="update({ xrBoundaryMargin: Number(($event.target as HTMLInputElement).value) })"
+              />
+            </div>
+            <p
+              v-if="store.ui.xrBoundaryWarning !== 'none'"
+              class="faint note"
+              :class="{ warn: true }"
+            >
+              {{
+                store.ui.xrActive
+                  ? store.ui.xrBoundaryWarning === 'outside'
+                    ? 'Outside the play-area boundary — step back inside.'
+                    : 'Approaching the play-area boundary.'
+                  : 'Boundary warning from the last session.'
+              }}
+              <template v-if="store.ui.xrBoundaryDistance !== null">
+                ({{ store.ui.xrBoundaryDistance.toFixed(2) }} m to edge)
+              </template>
+            </p>
+          </template>
+        </section>
+        <section class="group">
+          <h3>XR Top preset height</h3>
           <div class="field">
-            <label>View height · {{ settings.xrViewHeight.toFixed(1) }} m</label>
+            <label>Top preset height · {{ settings.xrViewHeight.toFixed(1) }} m</label>
             <input
               type="range"
               :min="XR_VIEW_MIN_HEIGHT"
@@ -435,7 +613,7 @@ onMounted(() => {
               :value="settings.xrViewHeight"
               @input="update({ xrViewHeight: Number(($event.target as HTMLInputElement).value) })"
             />
-            <span class="faint hint">How high the VR Top and Gource views sit above the table.</span>
+            <span class="faint hint">How high the elevated Top preset anchor sits above the table; Origin and Gource anchors stay at eye height above the virtual floor.</span>
           </div>
         </section>
         <section class="group">
@@ -477,7 +655,7 @@ onMounted(() => {
           </div>
           <p class="faint note">
             Playthrough at 1× lasts about {{ formatDuration(estimatedDuration) }} for the current timeline
-            ({{ formatDuration(controller.duration()) }} of simulated time).
+            ({{ formatDuration(timelineDuration) }} of simulated time).
           </p>
         </section>
         <section class="group">
@@ -600,8 +778,10 @@ onMounted(() => {
         <section class="group">
           <h3>Background music</h3>
           <p class="faint note">
-            Add an MP3 to loop under the animation, or use the microphone. Audio is faded in at the start and out
-            again at the end, and is included in deterministic renders and live captures.
+            Add an MP3 to set the animation length to the track and play it under the animation, or use the
+            microphone. Uploading an MP3 stretches or compresses the timeline so the animation ends exactly when the
+            track ends; removing it returns to the pacing-based length. Audio is faded in at the start and out again
+            at the end, and is included in deterministic renders and live captures.
           </p>
           <div class="field">
             <label>Audio source</label>
@@ -644,10 +824,10 @@ onMounted(() => {
           <p v-if="music.loading" class="faint note">Decoding and analysing the track…</p>
           <div v-else-if="music.fileName" class="music-track">
             <span class="music-name" :title="music.fileName">{{ music.fileName }}</span>
-            <span class="faint mono">{{ formatDuration(music.duration) }} loop</span>
+            <span class="faint mono">{{ formatDuration(music.duration) }} · animation length</span>
             <button class="btn ghost small" type="button" title="Remove the background music" @click="controller.clearMusic()">✕</button>
           </div>
-          <p v-else class="faint note">No track loaded. The animation plays silently.</p>
+          <p v-else class="faint note">No track loaded. The animation plays silently at the pacing-derived length.</p>
 
           <div class="field">
             <label>Volume · {{ Math.round(music.volume * 100) }}%</label>
@@ -754,7 +934,7 @@ onMounted(() => {
                 <label>Frame rate · {{ EXPORT_FPS_LABEL }} fps (fixed)</label>
                 <span class="faint hint">
                   {{ exportFramesEstimate.toLocaleString() }} frames for
-                  {{ formatDuration(controller.duration()) }} of history at {{ playbackSpeed }}× — the export follows the
+                  {{ formatDuration(timelineDuration) }} of history at {{ playbackSpeed }}× — the export follows the
                   playback speed you selected, so a faster speed means a shorter video.
                 </span>
               </div>

@@ -120,6 +120,17 @@ describe('LandingView', () => {
     loadDemo.mockRestore()
   })
 
+  it('offers a prominent Android APK download button to the latest release asset', () => {
+    const wrapper = mount(LandingView)
+    const link = wrapper.find('a.android-apk-btn')
+    expect(link.exists()).toBe(true)
+    expect(link.attributes('href')).toBe(
+      'https://github.com/hdlopesrocha/web-gource/releases/latest/download/WebGource-latest.apk',
+    )
+    expect(link.text()).toContain('Download Android APK')
+    expect(link.attributes('target')).toBe('_blank')
+  })
+
   it('detects the provider while typing and shows a badge', async () => {
     const wrapper = mount(LandingView)
     const input = wrapper.find('input[aria-label="Repository URL"]')
@@ -539,11 +550,98 @@ describe('StageView', () => {
     expect(wrapper.text()).toContain('← Repositories')
   })
 
+  it('offers page AR and WebXR AR controls with a camera feed element', async () => {
+    const getUserMedia = vi.fn()
+    Object.defineProperty(navigator, 'mediaDevices', {
+      value: { getUserMedia },
+      configurable: true,
+    })
+    try {
+      const toggleAr = vi.spyOn(controller, 'toggleAr').mockResolvedValue()
+      const wrapper = mount(StageView)
+      await wrapper.vm.$nextTick()
+      expect(wrapper.find('video.ar-feed').exists()).toBe(true)
+      const arButton = wrapper.findAll('button').find((entry) => entry.text().trim() === 'AR')
+      expect(arButton).toBeTruthy()
+      expect(arButton!.attributes('disabled')).toBeUndefined()
+      expect(wrapper.findAll('button').some((entry) => entry.text().trim() === 'XR AR')).toBe(true)
+      await arButton!.trigger('click')
+      expect(toggleAr).toHaveBeenCalledTimes(1)
+      toggleAr.mockRestore()
+    } finally {
+      delete (navigator as unknown as { mediaDevices?: unknown }).mediaDevices
+    }
+  })
+
   it('always offers the 3D view without a flat 2D toggle', () => {
     const wrapper = mount(StageView)
     const buttonNamed = (label: string) => wrapper.findAll('button').find((entry) => entry.text().trim() === label)
     expect(buttonNamed('2D')).toBeUndefined()
     expect(buttonNamed('Reset')).toBeTruthy()
+  })
+
+  it('reports unavailable WebXR clearly without showing unsupported capabilities', async () => {
+    const saved = {
+      xrSupported: store.ui.xrSupported,
+      xrArSupported: store.ui.xrArSupported,
+      xrTracking: store.ui.xrTracking,
+      xrTrackingMessage: store.ui.xrTrackingMessage,
+    }
+    try {
+      const wrapper = mount(StageView)
+      await flushPromises()
+      expect(store.ui.xrSupported).toBe(false)
+      expect(store.ui.xrArSupported).toBe(false)
+      expect(store.ui.xrTracking).toBe('unavailable')
+      const vr = wrapper.findAll('button').find((entry) => entry.text().trim() === 'VR')
+      const xrAr = wrapper.findAll('button').find((entry) => entry.text().trim() === 'XR AR')
+      expect(vr?.attributes('disabled')).toBeDefined()
+      expect(xrAr?.attributes('disabled')).toBeDefined()
+      expect(vr?.attributes('title')).toMatch(/WebXR headset/i)
+      expect(xrAr?.attributes('title')).toMatch(/AR-capable/i)
+      // Session-only controls are not shown when no session is running.
+      expect(wrapper.findAll('button').some((entry) => entry.text().trim() === 'Recalibrate')).toBe(false)
+      expect(wrapper.findAll('button').some((entry) => entry.text().trim() === 'Reset view')).toBe(false)
+    } finally {
+      Object.assign(store.ui, saved)
+    }
+  })
+
+  it('shows tracking status, recalibration controls and boundary warnings during an XR session', async () => {
+    const saved = {
+      xrSupported: store.ui.xrSupported,
+      xrActive: store.ui.xrActive,
+      xrMode: store.ui.xrMode,
+      xrTracking: store.ui.xrTracking,
+      xrTrackingMessage: store.ui.xrTrackingMessage,
+      xrBoundaryWarning: store.ui.xrBoundaryWarning,
+    }
+    const recalibrate = vi.spyOn(controller, 'recalibrateXr').mockImplementation(() => undefined)
+    const recenter = vi.spyOn(controller, 'recenterXrView').mockImplementation(() => undefined)
+    try {
+      store.ui.xrSupported = true
+      store.ui.xrActive = true
+      store.ui.xrMode = 'vr'
+      store.ui.xrTracking = 'tracking'
+      store.ui.xrTrackingMessage = 'local-floor · 6DoF position and orientation'
+      store.ui.xrBoundaryWarning = 'near'
+      const wrapper = mount(StageView)
+      await flushPromises()
+      expect(wrapper.find('.controls-hint').text()).toContain('Tracking')
+      expect(wrapper.find('.boundary-warning').text()).toMatch(/Approaching the play-area boundary/)
+      const recalibrateButton = wrapper.findAll('button').find((entry) => entry.text().trim() === 'Recalibrate')
+      const resetButton = wrapper.findAll('button').find((entry) => entry.text().trim() === 'Reset view')
+      expect(recalibrateButton).toBeTruthy()
+      expect(resetButton).toBeTruthy()
+      await recalibrateButton!.trigger('click')
+      await resetButton!.trigger('click')
+      expect(recalibrate).toHaveBeenCalledTimes(1)
+      expect(recenter).toHaveBeenCalledTimes(1)
+    } finally {
+      Object.assign(store.ui, saved)
+      recalibrate.mockRestore()
+      recenter.mockRestore()
+    }
   })
 })
 
@@ -893,7 +991,7 @@ describe('panels', () => {
     store.music.duration = 83
     await wrapper.vm.$nextTick()
     expect(section!.text()).toContain('song.mp3')
-    expect(section!.text()).toContain('1:23 loop')
+    expect(section!.text()).toContain('1:23 · animation length')
 
     const sliders = section!.findAll('input[type="range"]')
     expect(sliders).toHaveLength(3)
@@ -938,6 +1036,111 @@ describe('panels', () => {
     await openTab(wrapper, 'Recording')
     expect(wrapper.find('#music-file').exists()).toBe(false)
     expect(wrapper.text()).not.toContain('Audio-reactive visuals')
+  })
+
+  it('exposes WebXR tracking, movement and boundary controls only when available', async () => {
+    const savedUi = {
+      xrSupported: store.ui.xrSupported,
+      xrArSupported: store.ui.xrArSupported,
+      xrActive: store.ui.xrActive,
+      xrTracking: store.ui.xrTracking,
+      xrTrackingMessage: store.ui.xrTrackingMessage,
+      xrReferenceSpace: store.ui.xrReferenceSpace,
+      xrCalibrated: store.ui.xrCalibrated,
+      xrHasBoundedFloor: store.ui.xrHasBoundedFloor,
+      xrBoundaryWarning: store.ui.xrBoundaryWarning,
+      xrBoundaryDistance: store.ui.xrBoundaryDistance,
+    }
+    const savedSettings = {
+      xrMovementScale: store.settings.xrMovementScale,
+      xrMovementSensitivity: store.settings.xrMovementSensitivity,
+      xrShowBoundary: store.settings.xrShowBoundary,
+      xrBoundaryRadius: store.settings.xrBoundaryRadius,
+      xrBoundaryMargin: store.settings.xrBoundaryMargin,
+    }
+    try {
+      store.ui.xrSupported = false
+      store.ui.xrArSupported = false
+      store.ui.xrActive = false
+      const unavailable = mount(SettingsPanel)
+      await openTab(unavailable, 'Camera')
+      const unavailableSection = unavailable
+        .findAll('section.group')
+        .find((entry) => entry.find('h3').text().includes('WebXR 6DoF'))!
+      expect(unavailableSection.text()).toMatch(/WebXR is not available/i)
+      expect(unavailableSection.findAll('input[type="range"]')).toHaveLength(0)
+      expect(unavailableSection.text()).not.toContain('Enter VR')
+      unavailable.unmount()
+
+      store.ui.xrSupported = true
+      store.ui.xrArSupported = true
+      store.ui.xrTracking = 'tracking'
+      store.ui.xrTrackingMessage = 'local-floor · 6DoF position and orientation'
+      store.ui.xrReferenceSpace = 'local-floor'
+      store.ui.xrCalibrated = true
+      store.ui.xrHasBoundedFloor = false
+      store.ui.xrBoundaryWarning = 'near'
+      store.ui.xrBoundaryDistance = 0.2
+      const wrapper = mount(SettingsPanel)
+      await openTab(wrapper, 'Camera')
+      const section = wrapper
+        .findAll('section.group')
+        .find((entry) => entry.find('h3').text().includes('WebXR 6DoF'))!
+      expect(section.text()).toContain('Tracking status')
+      expect(section.text()).toContain('Tracking')
+      expect(section.text()).toContain('6DoF position and orientation')
+      expect(section.text()).toContain('local-floor')
+      expect(section.text()).toContain('origin calibrated')
+      expect(section.text()).toContain('Enter VR')
+      expect(section.text()).toContain('Enter XR AR')
+      expect(section.text()).toContain('Recalibrate position')
+      expect(section.text()).toContain('Reset / recenter view')
+      expect(section.text()).toContain('Physical movement sensitivity')
+      expect(section.text()).toContain('Virtual movement scale')
+      expect(section.text()).toContain('Show play-area boundary')
+      expect(section.text()).toContain('Virtual boundary radius')
+      expect(section.text()).toContain('Boundary warning distance')
+      expect(section.text()).toMatch(/user-defined virtual boundary/i)
+      expect(section.text()).toMatch(/Boundary warning from the last session/i)
+      expect(section.text()).toContain('0.20 m to edge')
+
+      // When a session is active the warning uses live wording and Exit XR appears.
+      store.ui.xrActive = true
+      await wrapper.vm.$nextTick()
+      expect(section.text()).toMatch(/Approaching the play-area boundary/i)
+      expect(section.text()).toContain('Exit XR')
+
+      // Changing sliders updates and clamps the persisted settings.
+      const fieldFor = (label: string) =>
+        section.findAll('div.field').find((entry) => entry.find('label').text().includes(label))!
+      const scaleInput = fieldFor('Virtual movement scale').find('input')
+      await scaleInput.setValue('2.5')
+      expect(store.settings.xrMovementScale).toBeCloseTo(2.5, 5)
+      const sensitivityInput = fieldFor('Physical movement sensitivity').find('input')
+      await sensitivityInput.setValue('0.5')
+      expect(store.settings.xrMovementSensitivity).toBeCloseTo(0.5, 5)
+      const radiusInput = fieldFor('Virtual boundary radius').find('input')
+      await radiusInput.setValue('3.5')
+      expect(store.settings.xrBoundaryRadius).toBeCloseTo(3.5, 5)
+      const marginInput = fieldFor('Boundary warning distance').find('input')
+      await marginInput.setValue('0.45')
+      expect(store.settings.xrBoundaryMargin).toBeCloseTo(0.45, 5)
+
+      const boundaryToggle = section
+        .findAll('label.switch')
+        .find((entry) => entry.text().includes('Show play-area boundary'))!
+      await boundaryToggle.find('input').setValue(false)
+      expect(store.settings.xrShowBoundary).toBe(false)
+
+      // Bounded-floor replaces the user-defined radius explanation.
+      store.ui.xrHasBoundedFloor = true
+      await wrapper.vm.$nextTick()
+      expect(section.text()).toMatch(/bounded-floor bounds/i)
+      expect(section.text()).not.toContain('Virtual boundary radius')
+    } finally {
+      Object.assign(store.ui, savedUi)
+      Object.assign(store.settings, savedSettings)
+    }
   })
 
   it('help overlay documents shortcuts and limitations', () => {

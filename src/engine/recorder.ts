@@ -1,3 +1,5 @@
+import { downloadBlobOrUrl } from '../platform/downloads'
+
 /**
  * Video export via `MediaRecorder` + `HTMLCanvasElement.captureStream`.
  *
@@ -293,12 +295,12 @@ export class VideoRecorder {
 
 /** Trigger a browser download for a recording result. */
 export function downloadRecording(result: RecordingResult, name: string): void {
-  const link = document.createElement('a')
-  link.href = result.url
-  link.download = `${name}.${result.extension}`
-  document.body.appendChild(link)
-  link.click()
-  link.remove()
+  downloadBlobOrUrl({
+    blob: result.blob,
+    url: result.url,
+    filename: `${name}.${result.extension}`,
+    mimeType: result.mimeType,
+  })
 }
 
 export { formatBytes } from '../util/format'

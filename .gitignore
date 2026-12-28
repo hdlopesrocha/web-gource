@@ -12,3 +12,13 @@ coverage
 
 # Local tooling/session data (not part of the project)
 data/
+
+# Android build outputs / local SDK + release signing secrets
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/.idea/
+*.iml
+android/keystore/
+android/keystore.properties

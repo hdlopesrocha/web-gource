@@ -4,6 +4,7 @@ import { controller } from '../engine/controller'
 import { DEMO_REPOSITORIES } from '../git/providers/demo'
 import { loadingPercent, providerDescriptors, store } from '../state/store'
 import TokenField from './TokenField.vue'
+import { ANDROID_APK_SIZE, ANDROID_APK_URL, isAndroidApp } from '../platform/android'
 
 const SNAPSHOT_CHOICES = [
   { value: 50, label: '50 commits', hint: 'Works with the anonymous GitHub quota.' },
@@ -23,6 +24,7 @@ const SAMPLE_REPOSITORIES = [
   'hdlopesrocha/infinity-edge-web', // 2026-10-14
 ]
 const sampleFillLabel = `Fill ${SAMPLE_REPOSITORIES.length} repositories`
+const inAndroidApp = isAndroidApp()
 
 // Pre-fill the projects from the last run. Profiles saved before multiple
 // projects only have `lastUrl`, which the store already migrated to `urls`.
@@ -363,6 +365,26 @@ const examples = [
           </p>
         </div>
       </section>
+
+      <section v-if="!inAndroidApp" class="android-cta panel">
+        <div class="android-cta-copy">
+          <span class="eyebrow">ANDROID APP</span>
+          <strong>Take Web Gource with you</strong>
+          <p class="muted">
+            Signed offline-bundled APK with native camera and microphone permissions, MP3 picker, Downloads export,
+            rotation-vector head tracking and fullscreen.
+          </p>
+        </div>
+        <a
+          class="btn primary android-apk-btn"
+          :href="ANDROID_APK_URL"
+          target="_blank"
+          rel="noreferrer noopener"
+          :title="`Download the signed Web Gource Android APK (${ANDROID_APK_SIZE})`"
+        >
+          ⬇ Download Android APK <span class="mono apk-size">{{ ANDROID_APK_SIZE }}</span>
+        </a>
+      </section>
     </div>
   </div>
 </template>
@@ -649,6 +671,63 @@ const examples = [
 .fill-samples:hover:not(:disabled) {
   border-color: rgba(94, 200, 255, 0.6);
   background: rgba(47, 125, 224, 0.26);
+}
+
+.android-cta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 16px 18px;
+}
+
+.android-cta-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.android-cta-copy .eyebrow {
+  font-size: 10px;
+  letter-spacing: 0.16em;
+  color: var(--accent);
+  font-weight: 700;
+}
+
+.android-cta-copy strong {
+  font-size: 15px;
+  color: #e8f4ff;
+}
+
+.android-cta-copy p {
+  margin: 0;
+  font-size: 12.5px;
+}
+
+.android-apk-btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+}
+
+.android-apk-btn .apk-size {
+  font-size: 11px;
+  opacity: 0.8;
+}
+
+@media (max-width: 640px) {
+  .android-cta {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .android-apk-btn {
+    justify-content: center;
+    min-height: 44px;
+  }
 }
 
 .features {

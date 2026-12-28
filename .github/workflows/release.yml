@@ -1,0 +1,213 @@
+name: Release Android APK
+
+# Builds the web app, validates package.json/CHANGELOG, builds a signed Android
+# release APK (or uses the committed signed prebuilt fallback) and publishes the
+# standard assets: WebGource-vX.Y.Z.apk, WebGource-latest.apk and SHA-256.
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+    branches:
+      - master
+    paths:
+      - '.github/workflows/release.yml'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing release tag to publish (e.g. v1.0.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      RELEASE_ROOT: ${{ github.workspace }}/source
+      CHANGELOG_FILE: ${{ github.workspace }}/tooling/CHANGELOG.md
+    steps:
+      - name: Check out release tooling
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: tooling
+          fetch-depth: 0
+
+      - name: Resolve release tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
+          elif [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            TAG="$GITHUB_REF_NAME"
+          else
+            TAG="v$(node -p "require('./tooling/package.json').version")"
+          fi
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Not a valid release tag: $TAG"
+            exit 1
+          fi
+          git -C tooling fetch --tags --force --quiet origin
+          git -C tooling rev-parse -q --verify "refs/tags/$TAG^{commit}" >/dev/null || {
+            echo "::error::Tag $TAG does not exist on origin. Push the tag before running the release workflow."
+            exit 1
+          }
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag: $TAG"
+
+      - name: Check out release source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+          path: source
+          fetch-depth: 1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: source/package-lock.json
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Prepare Android SDK
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          if [ -d "$SDK/cmdline-tools/latest/bin" ]; then
+            echo "$SDK/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          fi
+          if [ -d "$SDK/platform-tools" ]; then
+            echo "$SDK/platform-tools" >> "$GITHUB_PATH"
+          fi
+          SDKMGR="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          if [ -x "$SDKMGR" ]; then
+            yes | "$SDKMGR" --licenses >/dev/null 2>&1 || true
+            "$SDKMGR" "platforms;android-35" "build-tools;35.0.0" >/dev/null
+          else
+            echo "sdkmanager not found; using the preinstalled Android SDK at $SDK"
+          fi
+          ls -d "$SDK/platforms/android-35" "$SDK/build-tools/"* 2>/dev/null | tail -5
+
+      - name: Install npm dependencies
+        working-directory: source
+        run: npm ci
+
+      - name: Validate version and changelog
+        run: bash tooling/scripts/check-version.sh "${{ steps.meta.outputs.tag }}"
+
+      - name: Type-check, test and build web app
+        working-directory: source
+        run: |
+          npm run typecheck
+          npm test
+          npm run build
+
+      - name: Build or select signed release APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          OUT="$RUNNER_TEMP/WebGource-release.apk"
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            echo "Building signed release APK from source with repository secrets."
+            mkdir -p source/android/keystore
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > source/android/keystore/webgource-release.jks
+            cat > source/android/keystore.properties <<CD
+          storeFile=keystore/webgource-release.jks
+          storePassword=${ANDROID_KEYSTORE_PASSWORD}
+          keyAlias=${ANDROID_KEY_ALIAS}
+          keyPassword=${ANDROID_KEY_PASSWORD}
+          CD
+            (cd source/android && ./gradlew assembleRelease -PskipWebBuild --no-daemon)
+            cp source/android/app/build/outputs/apk/release/app-release.apk "$OUT"
+          elif [ -f source/WebGource-release.apk ]; then
+            echo "::warning::Android signing secrets are not configured; attaching the signed APK committed at $RELEASE_TAG."
+            cp source/WebGource-release.apk "$OUT"
+          else
+            echo "::error::No Android signing secrets configured and no WebGource-release.apk committed at $RELEASE_TAG."
+            exit 1
+          fi
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/android-sdk}}"
+          APKSIGNER="$(find "$SDK/build-tools" -maxdepth 2 -name apksigner -type f | sort -V | tail -1)"
+          AAPT="$(find "$SDK/build-tools" -maxdepth 2 -name aapt -type f | sort -V | tail -1)"
+          if [ -z "$APKSIGNER" ] || [ -z "$AAPT" ]; then
+            echo "::error::apksigner/aapt not found under $SDK/build-tools"
+            exit 1
+          fi
+          "$APKSIGNER" verify "$OUT"
+          BADGING="$("$AAPT" dump badging "$OUT" | head -1)"
+          ACTUAL_VERSION="$(printf '%s\n' "$BADGING" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p")"
+          if [ "$ACTUAL_VERSION" != "$RELEASE_VERSION" ]; then
+            echo "::error::APK versionName '$ACTUAL_VERSION' does not match release '$RELEASE_VERSION'."
+            exit 1
+          fi
+          echo "Verified signed APK versionName=$ACTUAL_VERSION"
+          VERSIONED="WebGource-v${RELEASE_VERSION}.apk"
+          LATEST="WebGource-latest.apk"
+          cp "$OUT" "release-assets/$VERSIONED"
+          cp "$OUT" "release-assets/$LATEST"
+          (cd release-assets && sha256sum "$VERSIONED" "$LATEST" > "${VERSIONED}.sha256")
+          cat "release-assets/${VERSIONED}.sha256"
+
+      - name: Generate release notes
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          bash tooling/scripts/release-notes.sh "$RELEASE_TAG" > release-notes.md
+          cat >> release-notes.md <<EOF
+
+          ---
+
+          **Web app:** https://hdlopesrocha.github.io/web-gource/
+          **Android app:** download \`WebGource-v${RELEASE_VERSION}.apk\` (pinned to this release) or \`WebGource-latest.apk\` (latest alias) below; SHA-256 checksums are in \`WebGource-v${RELEASE_VERSION}.apk.sha256\`.
+          **Source:** https://github.com/${{ github.repository }}/tree/$RELEASE_TAG
+          EOF
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          PRERELEASE_FLAG=""
+          if [[ "$RELEASE_VERSION" == *-* ]]; then PRERELEASE_FLAG="--prerelease"; fi
+          VERSIONED="WebGource-v${RELEASE_VERSION}.apk"
+          LATEST="WebGource-latest.apk"
+          CHECKSUM="${VERSIONED}.sha256"
+          if gh release view "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" \
+              --title "Web Gource $RELEASE_TAG" --notes-file release-notes.md $PRERELEASE_FLAG
+            gh release upload "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" \
+              "release-assets/$VERSIONED" "release-assets/$LATEST" "release-assets/$CHECKSUM" --clobber
+          else
+            gh release create "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" \
+              "release-assets/$VERSIONED" "release-assets/$LATEST" "release-assets/$CHECKSUM" \
+              --title "Web Gource $RELEASE_TAG" --notes-file release-notes.md --verify-tag $PRERELEASE_FLAG
+          fi

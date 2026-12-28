@@ -754,6 +754,31 @@ describe('layer ordering', () => {
     renderer.dispose()
   })
 
+  it('hides the backdrop and clears transparent for AR passthrough, then restores it', () => {
+    const clearCalls: unknown[][] = []
+    const gl = fakeGl()
+    gl.setClearColor = ((...args: unknown[]) => {
+      clearCalls.push(args)
+      return undefined
+    }) as unknown as THREE.WebGLRenderer['setClearColor']
+    const renderer = new SceneRenderer(stubCanvas(), { gl })
+    const backdrop = renderer.scene.children[0] as THREE.Mesh
+
+    expect(renderer.passthrough).toBe(false)
+    expect(backdrop.visible).toBe(true)
+
+    renderer.setTransparentBackground(true)
+    expect(renderer.passthrough).toBe(true)
+    expect(backdrop.visible).toBe(false)
+    expect(clearCalls.at(-1)?.[1]).toBe(0)
+
+    renderer.setTransparentBackground(false)
+    expect(renderer.passthrough).toBe(false)
+    expect(backdrop.visible).toBe(true)
+    expect(clearCalls.at(-1)?.[1]).toBe(1)
+    renderer.dispose()
+  })
+
   it('flies the camera in free mode without disturbing the orbit view', () => {
     const rig = new OrbitCamera()
     const bounds = { center: { x: 0, y: 0, z: 0 }, radius: 40 }

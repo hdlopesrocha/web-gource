@@ -19,10 +19,17 @@ function devCertificate(): { cert: Buffer; key: Buffer } | undefined {
   }
 }
 
+const packageJson = JSON.parse(
+  readFileSync(fileURLToPath(new URL('./package.json', import.meta.url)), 'utf8'),
+) as { version: string }
+
 export default defineConfig({
   // Relative asset URLs: the same build works from a domain root and from a
   // project subpath such as https://<user>.github.io/<repo>/.
   base: './',
+  define: {
+    __APP_VERSION__: JSON.stringify(packageJson.version),
+  },
   plugins: [vue()],
   resolve: {
     alias: {

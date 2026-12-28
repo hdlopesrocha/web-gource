@@ -1,0 +1,36 @@
+# Changelog
+
+All notable changes to Web Gource are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
+[Semantic Versioning](https://semver.org/). Release notes are extracted from the
+matching `## [version]` section by the GitHub Release workflow.
+
+## [Unreleased]
+
+Changes queued for the next release go here. Add the new version section with its
+release date when preparing a release.
+
+## [1.0.0] - 2026-12-28
+
+### Added
+
+- Complete Android app (`android/`) bundling the same Vue 3 + Three.js web build
+  offline at a secure `appassets.androidplatform.net` origin, with native
+  rotation-vector gyroscope head tracking, camera/microphone runtime permissions
+  for page AR and microphone music, Android document picker for MP3 uploads,
+  chunked Downloads export for WebM/MP4 videos, clipboard bridge, immersive
+  fullscreen, hardware Back handling and branded launcher/loading screen.
+- Native WebXR 6DoF tracking and physical locomotion for immersive VR
+  (`immersive-vr`) and AR (`immersive-ar`): reference-space probing/fallback,
+  Y-up to Z-up quaternion coordinate conversion, calibrated player-rig
+  locomotion with movement sensitivity/scale, bounded-floor and user-defined
+  play-area boundaries, tracking diagnostics, recalibration, recentering and
+  full lifecycle restoration.
+- AR camera backdrop mode for the page and WebXR passthrough, ambient
+  audio-reactive visuals, deterministic 60 fps WebM/MP4 video export with mixed
+  Opus/AAC music, live capture and duration-matched MP3 soundtracks.
+- Duration-matched background music (uploading an MP3 stretches/compresses the
+  timeline to the track length), multi-project layout, activity heatmaps,
+  deterministic 60 fps WebM/MP4 export with mixed Opus/AAC music, live capture,
+  full unit/component test suite and WebXR technical report.

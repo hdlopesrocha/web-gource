@@ -21,5 +21,10 @@ declare global {
 window.webGource = {
   store,
   controller,
-  version: '1.0.0',
+  version: typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.0.0',
 }
+
+import { handleAndroidBack } from './platform/handleBack'
+
+/** Hardware Back button bridge for the Android shell. */
+window.__webGourceHandleBack = handleAndroidBack

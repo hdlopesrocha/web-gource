@@ -22,8 +22,10 @@ import * as THREE from 'three'
 import type { ActivityBucket } from '../timeline/types'
 import type { ContributionCalendar, HourDayGrid, WeekdayHourGrid } from '../timeline/activity'
 import type { SizeMode } from '../sim/simulation'
-import { XR_CAMERA_VIEWS, type XrCameraView } from './xr'
+import { XR_CAMERA_VIEWS, XR_TRACKING_LABELS, type XrCameraView, type XrMode } from './xr'
+import type { XrTrackingState } from '../state/store'
 import { formatBytes } from '../util/format'
+import { formatDuration } from '../timeline/schedule'
 import { drawInfoPanel, fitText, wrapText, type InfoPanelModel } from './info-panel'
 import {
   drawActivityBars,
@@ -61,7 +63,7 @@ export const XR_CAMERA_VIEW_LABELS: Record<XrCameraView, string> = {
   gource: 'Gource',
 }
 
-export const XR_SETTINGS_TABS = ['visual', 'camera', 'filters', 'music', 'data'] as const
+export const XR_SETTINGS_TABS = ['visual', 'camera', 'filters', 'music', 'data', 'xr'] as const
 export type XrSettingsTab = (typeof XR_SETTINGS_TABS)[number]
 
 export const XR_SETTINGS_TAB_LABELS: Record<XrSettingsTab, string> = {
@@ -70,6 +72,7 @@ export const XR_SETTINGS_TAB_LABELS: Record<XrSettingsTab, string> = {
   filters: 'Filters',
   music: 'Music',
   data: 'Data',
+  xr: 'XR',
 }
 
 /** Boolean renderer settings the VR UI can toggle. */
@@ -89,11 +92,19 @@ export const XR_TOGGLE_SETTINGS = [
   'autoZoom',
   'dynamicLayout',
   'gamepad',
+  'xrShowBoundary',
 ] as const
 export type XrToggleSetting = (typeof XR_TOGGLE_SETTINGS)[number] | 'hideHiddenFolders'
 
 /** Settings cycled through one of a short list of values. */
-export const XR_CYCLE_SETTINGS = ['sizeMode', 'fileColorMode'] as const
+export const XR_CYCLE_SETTINGS = [
+  'sizeMode',
+  'fileColorMode',
+  'xrMovementSensitivity',
+  'xrMovementScale',
+  'xrBoundaryRadius',
+  'xrBoundaryMargin',
+] as const
 export type XrCycleSetting = (typeof XR_CYCLE_SETTINGS)[number]
 
 export interface Rect {
@@ -112,8 +123,16 @@ export type XrScreenAction =
   | { kind: 'seek'; ratio: number }
   | { kind: 'cycleSpeed' }
   | { kind: 'recenter' }
+  | { kind: 'recalibrateXr' }
+  | { kind: 'recenterXrView' }
+  | { kind: 'adjustXrMovementScale'; delta: number }
+  | { kind: 'adjustXrMovementSensitivity'; delta: number }
+  | { kind: 'toggleXrBoundary' }
+  | { kind: 'adjustXrBoundaryRadius'; delta: number }
+  | { kind: 'adjustXrBoundaryMargin'; delta: number }
   | { kind: 'viewPreset'; view: XrCameraView }
   | { kind: 'exitVr' }
+  | { kind: 'switchXrMode'; mode: XrMode }
   | { kind: 'toggleMinimap' }
   | { kind: 'authorPage'; delta: number }
   | { kind: 'toggleAuthor'; id: string }
@@ -162,6 +181,16 @@ export interface XrScreenSettings {
   xrViewHeight: number
   /** Camera dolly along the view direction, in metres. */
   xrViewZoom: number
+  /** Virtual-world movement multiplier (1 = 1:1 physical scale). */
+  xrMovementScale: number
+  /** Physical movement sensitivity multiplier. */
+  xrMovementSensitivity: number
+  /** Whether the play-area boundary is drawn. */
+  xrShowBoundary: boolean
+  /** User-defined virtual boundary radius in metres. */
+  xrBoundaryRadius: number
+  /** Boundary proximity warning distance in metres. */
+  xrBoundaryMargin: number
 }
 
 export interface XrPlaybackState {
@@ -204,6 +233,10 @@ export interface XrScreenState {
   settingsTab: XrSettingsTab
   /** Active camera view, so the matching footer button is highlighted. */
   cameraView: XrCameraView
+  /** Current immersive presentation mode; absent is treated as VR. */
+  xrMode?: XrMode
+  /** Which immersive modes this browser/device reports as supported. */
+  capabilities?: { vr: boolean; ar: boolean }
   hovered: string | null
   repoLabel: string
   repoTitle: string
@@ -213,6 +246,16 @@ export interface XrScreenState {
   loading: XrLoadingState
   warnings: string[]
   xrError: string | null
+  tracking?: {
+    state: XrTrackingState
+    message: string
+    referenceSpace: string | null
+    calibrated: boolean
+    boundedFloor: boolean
+    boundarySource: 'bounded-floor' | 'virtual' | 'none'
+    boundaryWarning: 'none' | 'near' | 'outside'
+    boundaryDistance: number | null
+  }
   recording: XrRecordingState | null
   info: InfoPanelModel
   stats: {
@@ -250,6 +293,8 @@ export interface XrScreenState {
     source: 'file' | 'microphone'
     volume: number
     reactive: boolean
+    /** Duration of the uploaded track in seconds, when one is loaded. */
+    duration?: number
   }
   /** Draws the shared minimap into the overview card. */
   drawMinimap?: (ctx: CanvasRenderingContext2D, x: number, y: number, size: number) => void
@@ -301,9 +346,16 @@ function addControl(
 
 function topControls(width: number, state: XrScreenState, controls: XrScreenControl[]): Rect {
   const header: Rect = { x: PAD, y: PAD, width: width - PAD * 2, height: HEADER_HEIGHT }
-  const buttonWidth = 104
+  const buttonWidth = 96
   const buttonHeight = 56
-  const gap = 8
+  const gap = 6
+  const mode = state.xrMode ?? 'vr'
+  const otherMode: XrMode = mode === 'ar' ? 'vr' : 'ar'
+  const otherSupported = state.capabilities
+    ? otherMode === 'ar'
+      ? state.capabilities.ar
+      : state.capabilities.vr
+    : true
   const actions: { id: string; action: XrScreenAction; label: string; active?: boolean }[] = [
     { id: 'view-activity', action: { kind: 'view', view: 'activity' }, label: 'Activity', active: state.view === 'activity' },
     { id: 'view-authors', action: { kind: 'view', view: 'authors' }, label: 'Authors', active: state.view === 'authors' },
@@ -311,7 +363,17 @@ function topControls(width: number, state: XrScreenState, controls: XrScreenCont
     { id: 'view-settings', action: { kind: 'view', view: 'settings' }, label: 'Settings', active: state.view === 'settings' },
     { id: 'view-help', action: { kind: 'view', view: 'help' }, label: 'Help', active: state.view === 'help' },
     { id: 'recenter', action: { kind: 'recenter' }, label: 'Recenter' },
-    { id: 'exit-vr', action: { kind: 'exitVr' }, label: 'Exit VR' },
+    ...(otherSupported
+      ? [
+          {
+            id: 'xr-mode-toggle',
+            action: { kind: 'switchXrMode' as const, mode: otherMode },
+            label: otherMode === 'ar' ? 'AR' : 'VR',
+            active: mode === 'ar',
+          },
+        ]
+      : []),
+    { id: 'exit-vr', action: { kind: 'exitVr' }, label: mode === 'ar' ? 'Exit AR' : 'Exit VR' },
   ]
   const total = actions.length * buttonWidth + (actions.length - 1) * gap
   let x = header.x + header.width - 16 - total
@@ -610,6 +672,56 @@ function addSettingsControls(state: XrScreenState, content: Rect, controls: XrSc
     return
   }
 
+  if (state.settingsTab === 'xr') {
+    const rows: {
+      id: string
+      label: string
+      value: string
+      action: XrScreenAction
+      active?: boolean
+    }[] = [
+      { id: 'xr-recalibrate', label: 'Recalibrate position', value: 'Run', action: { kind: 'recalibrateXr' } },
+      { id: 'xr-recenter', label: 'Reset / recenter view', value: 'Run', action: { kind: 'recenterXrView' } },
+      {
+        id: 'cycle:xrMovementSensitivity',
+        label: 'Movement sensitivity',
+        value: `${settings.xrMovementSensitivity.toFixed(2)}×`,
+        action: { kind: 'cycleSetting', key: 'xrMovementSensitivity' },
+      },
+      {
+        id: 'cycle:xrMovementScale',
+        label: 'Movement scale',
+        value: `${settings.xrMovementScale.toFixed(2)}×`,
+        action: { kind: 'cycleSetting', key: 'xrMovementScale' },
+      },
+      {
+        id: 'setting:xrShowBoundary',
+        label: 'Boundary visualisation',
+        value: settings.xrShowBoundary ? 'On' : 'Off',
+        action: { kind: 'toggleSetting', key: 'xrShowBoundary' },
+        active: settings.xrShowBoundary,
+      },
+    ]
+    if (!state.tracking?.boundedFloor) {
+      rows.push({
+        id: 'cycle:xrBoundaryRadius',
+        label: 'Virtual boundary radius',
+        value: `${settings.xrBoundaryRadius.toFixed(1)} m`,
+        action: { kind: 'cycleSetting', key: 'xrBoundaryRadius' },
+      })
+    }
+    rows.push({
+      id: 'cycle:xrBoundaryMargin',
+      label: 'Boundary warning',
+      value: `${settings.xrBoundaryMargin.toFixed(2)} m`,
+      action: { kind: 'cycleSetting', key: 'xrBoundaryMargin' },
+    })
+    rows.forEach((row, index) => {
+      settingsRow(controls, content, index, row.id, row.label, row.value, row.action, { active: row.active })
+    })
+    return
+  }
+
   // Data: the tab is informational; drawSettings paints its project and
   // statistics grid directly, so it contributes no setting rows.
 }
@@ -651,6 +763,7 @@ export function xrScreenKey(state: XrScreenState): string {
     state.view,
     state.settingsTab,
     state.cameraView,
+    state.xrMode ?? 'vr',
     state.hovered ?? '',
     state.repoLabel,
     state.summary,
@@ -708,6 +821,13 @@ export function xrScreenKey(state: XrScreenState): string {
     state.music.source,
     Math.round(state.music.volume * 100),
     state.music.reactive ? 1 : 0,
+    state.music.duration ?? 0,
+    state.tracking?.state ?? '',
+    state.tracking?.message ?? '',
+    state.tracking?.referenceSpace ?? '',
+    state.tracking?.calibrated ? 1 : 0,
+    state.tracking?.boundarySource ?? '',
+    state.tracking?.boundaryWarning ?? '',
   ].join('|')
 }
 
@@ -816,9 +936,11 @@ function drawHeader(ctx: CanvasRenderingContext2D, layout: XrScreenLayout, state
     border: 'rgba(255,255,255,0.10)',
   })
   drawLabel(ctx, 'WEB GOURCE', header.x + 20, header.y + 32, 17, '#cfeaff', '700')
-  drawLabel(ctx, 'IMMERSIVE UI', header.x + 20, header.y + 58, 12, 'rgba(255,255,255,0.35)', '600')
+  const trackingLabel = state.tracking ? XR_TRACKING_LABELS[state.tracking.state] : 'Ready'
+  const modeLabel = state.xrMode === 'ar' ? 'AR PASSTHROUGH' : 'IMMERSIVE'
+  drawLabel(ctx, fitText(ctx, `${modeLabel} · ${trackingLabel.toUpperCase()}`, 165), header.x + 20, header.y + 58, 12, state.tracking?.state === 'lost' ? '#ffb8c0' : 'rgba(255,255,255,0.42)', '600')
   const infoX = header.x + 190
-  const infoWidth = 560
+  const infoWidth = 500
   drawLabel(ctx, fitText(ctx, state.repoLabel, infoWidth), infoX, header.y + 30, 27, '#edf7ff', '650')
   let summary = state.summary
   if (state.loading.active || state.loading.streaming) {
@@ -1244,7 +1366,39 @@ function drawSettings(ctx: CanvasRenderingContext2D, layout: XrScreenLayout, sta
   const content = layout.content
   if (!content) return
   drawContentChrome(ctx, content)
-  drawModalTitle(ctx, content, 'Settings', 'Visualization, camera, filters, music and data — all from the VR screen')
+  const subtitle =
+    state.settingsTab === 'xr'
+      ? `Tracking: ${XR_TRACKING_LABELS[state.tracking?.state ?? 'ready']}${state.tracking?.referenceSpace ? ` · ${state.tracking.referenceSpace}` : ''}`
+      : 'Visualization, camera, filters, music and data — all from the VR screen'
+  drawModalTitle(ctx, content, 'Settings', subtitle)
+
+  if (state.settingsTab === 'xr') {
+    const tracking = state.tracking
+    const boundarySource = tracking?.boundarySource ?? 'none'
+    const boundaryLine =
+      boundarySource === 'bounded-floor'
+        ? 'Play area: WebXR bounded-floor (platform bounds)'
+        : boundarySource === 'virtual'
+          ? 'Play area: user-defined virtual boundary (not an OS guardian)'
+          : 'Play area: no boundary active'
+    drawLabel(
+      ctx,
+      fitText(ctx, tracking?.message ?? 'Native WebXR 6DoF tracking', content.width - 36),
+      content.x + 18,
+      content.y + 520,
+      14,
+      TEXT_COLOR,
+    )
+    drawLabel(
+      ctx,
+      fitText(ctx, `${boundaryLine}${tracking?.boundaryWarning === 'near' ? ' · NEAR BOUNDARY' : tracking?.boundaryWarning === 'outside' ? ' · OUTSIDE BOUNDARY' : ''}`, content.width - 36),
+      content.x + 18,
+      content.y + 542,
+      13,
+      tracking?.boundaryWarning === 'outside' ? '#ffb8c0' : tracking?.boundaryWarning === 'near' ? '#ffd479' : TEXT_COLOR,
+    )
+    return
+  }
 
   if (state.settingsTab === 'data') {
     const rows = settingRowsFor(state)
@@ -1296,14 +1450,10 @@ function drawSettings(ctx: CanvasRenderingContext2D, layout: XrScreenLayout, sta
   }
 
   if (state.settingsTab === 'music') {
-    drawLabel(
-      ctx,
-      fitText(ctx, state.music.fileName ? `Loaded track: ${state.music.fileName}` : 'No audio file loaded. Pick one in the desktop Settings → Music panel.', content.width - 36),
-      content.x + 18,
-      content.y + 526,
-      14,
-      TEXT_COLOR,
-    )
+    const track = state.music.fileName
+      ? `Loaded track: ${state.music.fileName}${state.music.duration && state.music.duration > 0 ? ` · ${formatDuration(state.music.duration)} (animation length)` : ''}`
+      : 'No audio file loaded. Pick one in the desktop Settings → Music panel.'
+    drawLabel(ctx, fitText(ctx, track, content.width - 36), content.x + 18, content.y + 526, 14, TEXT_COLOR)
   }
 
   drawSettingsHint(ctx, content)
@@ -1347,7 +1497,7 @@ function drawWarnings(ctx: CanvasRenderingContext2D, layout: XrScreenLayout, sta
   const statusTop = content.y + content.height - 108
   const lines: { text: string; color: string }[] = []
   if (state.loading.error) lines.push({ text: `Loading stopped: ${state.loading.error}`, color: '#ffb8c0' })
-  if (state.xrError) lines.push({ text: `VR: ${state.xrError}`, color: '#ffb8c0' })
+  if (state.xrError) lines.push({ text: `XR: ${state.xrError}`, color: '#ffb8c0' })
   for (const warning of state.warnings) lines.push({ text: `• ${warning}`, color: TEXT_COLOR })
   if (lines.length === 0) {
     drawLabel(ctx, 'No warnings. Everything loaded cleanly.', content.x + 20, y + 18, 18, TEXT_COLOR)
@@ -1422,7 +1572,9 @@ function drawHelp(ctx: CanvasRenderingContext2D, layout: XrScreenLayout): void {
       lines: [
         'Activity opens both commit charts.',
         'Authors shows every author instance; touch a row to hide or show it.',
-        'Settings contains Visual, Camera, Filters, Music and Data. Exit VR returns to the desktop UI.',
+        'Settings contains Visual, Camera, Filters, Music, Data and XR. Exit VR/AR returns to the desktop UI.',
+        'XR tracking: recalibrate position, reset/recenter view, movement sensitivity/scale and play-area boundaries live in the XR tab.',
+        'The AR / VR header button switches between immersive VR and camera passthrough on devices that support both.',
       ],
     },
     {

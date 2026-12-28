@@ -1,0 +1,510 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=2.3cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{titlesec}
+\usepackage[hidelinks]{hyperref}
+
+\hypersetup{
+  pdftitle={Native WebXR 6DoF Tracking and Physical Locomotion in Web Gource},
+  pdfauthor={Henrique Lopes Rocha},
+  pdfsubject={Native WebXR integration, 6DoF tracking, coordinate conversion, physical locomotion, play-area boundaries and session lifecycle},
+  pdfkeywords={WebXR, 6DoF, VR, AR, Three.js, Gource, locomotion, reference spaces, bounded-floor}
+}
+
+\definecolor{codebg}{RGB}{246,248,251}
+\definecolor{codeframe}{RGB}{205,214,226}
+\definecolor{accent}{RGB}{30,95,170}
+
+\lstset{
+  basicstyle=\ttfamily\small,
+  backgroundcolor=\color{codebg},
+  frame=single,
+  rulecolor=\color{codeframe},
+  breaklines=true,
+  columns=fullflexible,
+  keepspaces=true,
+  showstringspaces=false,
+  keywordstyle=\color{accent}\bfseries,
+  commentstyle=\color{gray},
+  extendedchars=true
+}
+
+\titleformat{\section}{\Large\bfseries\color{accent}}{\thesection}{0.7em}{}
+\titleformat{\subsection}{\large\bfseries}{\thesubsection}{0.6em}{}
+\setlist[itemize]{leftmargin=1.4em,itemsep=2pt}
+\setlist[enumerate]{leftmargin=1.6em,itemsep=2pt}
+
+\title{\textbf{Native WebXR 6DoF Tracking and Physical Locomotion in Web Gource}}
+\author{Henrique Lopes Rocha\\[2pt]\url{https://hdlopesrocha.github.io/}}
+\date{28 December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This report documents the native WebXR integration added to Web Gource. The existing Three.js tabletop
+visualisation is preserved, while the headset or smartphone browser supplies the real six-degree-of-freedom
+(6DoF) viewer pose from WebXR. A single coordinate-conversion layer maps WebXR's Y-up tracking space into
+Gource's Z-up tabletop using proper quaternion rotations. A separate physical-locomotion system calibrates a
+tracking origin, applies real room-scale displacement to a player rig (with configurable movement sensitivity
+and virtual-world scale), and leaves the headset camera's local tracked pose untouched. Immersive VR
+(\texttt{immersive-vr}) and immersive AR (\texttt{immersive-ar}) sessions, reference-space probing and fallback,
+bounded-floor and user-defined play-area boundaries, tracking diagnostics, calibration/recentering, robust
+lifecycle cleanup and non-XR control restoration are implemented. Automated tests cover the coordinate layer,
+locomotion mathematics, reference-space selection, session lifecycle, pose sampling, tracking loss/recovery,
+boundaries and UI state. Hardware validation was not possible in the development environment; a practical manual
+test procedure is documented.
+\end{abstract}
+
+\tableofcontents
+\bigskip
+
+\section{Existing architecture investigated}
+
+Before changing anything, the repository was inspected in detail. The relevant modules were:
+
+\begin{longtable}{>{\ttfamily}p{0.27\linewidth}p{0.65\linewidth}}
+\toprule
+\normalfont Module & Role before this work \\
+\midrule
+\texttt{src/render/xr.ts} & WebXR session bookkeeping: capability probe, \texttt{requestSession}, Three.js
+\texttt{renderer.xr} attachment, rig tipping, fixed camera-view presets and restore logic. \\
+\texttt{src/render/xr-screen.ts} & Complete in-scene WebXR dashboard drawn into one canvas plane: header,
+stage cards, footer timeline/transport, Activity, Authors, Settings, Help and Warnings pages; pure layout,
+hit testing and gaze actions. \\
+\texttt{src/render/xr-ui.ts} & Circular gaze reticle and dwell accumulator. \\
+\texttt{src/render/orientation.ts} & Device-orientation / gyroscope controller using
+\texttt{deviceorientation} (outside WebXR). \\
+\texttt{src/render/gamepad.ts} & Gamepad polling and pure control mapping. \\
+\texttt{src/render/camera.ts} & \texttt{OrbitCamera}: desktop orbit/pan/zoom, free 6-DOF gamepad/gyro mode,
+clipping planes and camera framing. \\
+\texttt{src/engine/controls.ts} & Camera-control device orchestration (gamepad, gyroscope permission and
+calibration). \\
+\texttt{src/engine/engine.ts} & Playback clock, simulation update, rendering loop through
+\texttt{renderer.setAnimationLoop}, HUD throttling, XR UI update, deterministic export and recording hooks. \\
+\texttt{src/engine/controller.ts} & Application orchestration for loading, filters, playback, settings, music,
+AR page mode and XR commands. \\
+\texttt{src/state/store.ts} & Reactive application state and persisted settings. \\
+\texttt{src/ui/StageView.vue} & Stage canvas, toolbar, notices, page AR video feed and input handling. \\
+\texttt{src/ui/SettingsPanel.vue} & Tabbed desktop/mobile settings UI. \\
+\texttt{README.md} & User documentation, browser requirements, testing and limitations. \\
+\bottomrule
+\end{longtable}
+
+\subsection*{Session creation and termination}
+The previous \texttt{XrSession} requested \texttt{immersive-vr} (and later \texttt{immersive-ar}) through an
+injectable \texttt{XrSystemLike}, enabled \texttt{renderer.xr}, called \texttt{setReferenceSpaceType} with a fixed
+type, parented the camera to a rig group, scaled/centred the tabletop root and called \texttt{manager.setSession}.
+On session end or failure it restored transforms and flags and set store UI state. It did not probe alternative
+reference spaces, read bounded-floor bounds, monitor tracking quality/loss/resets or sample \texttt{XRFrame}
+poses itself.
+
+\subsection*{How Three.js receives the XR camera pose}
+Three's \texttt{WebXRManager} obtains a pose from each XR frame, updates its internal \texttt{cameraXR} array
+camera and calls the application animation loop with \texttt{(time, frame)}. In \texttt{updateCamera(camera)} it
+combines the raw XR camera pose with the camera's parent world matrix, updates \texttt{camera.matrixWorld}, eye
+cameras and user camera local transform/projection. The old engine drove frames through Three's XR-aware
+animation loop and called \texttt{xr.updateCamera(rig.camera)} manually before scene updates.
+
+\subsection*{Camera orientation, movement and the old XR override}
+Desktop controls use an orbit camera with a free 6-DOF mode. The gyroscope controller maps
+\texttt{deviceorientation} angles directly into the Z-up frame. In WebXR, the old implementation overrode the
+physical headset pose each frame: \texttt{applyCameraPose()} computed one of three fixed viewpoints, cancelled
+the headset position by moving the rig opposite to the tracked position and removed head roll with
+\texttt{lockHorizon}. As a result, physical position did not produce room-scale locomotion and head roll was
+suppressed. The desktop gamepad/gyroscope update was still invoked before the XR block, although Three
+subsequently overwrote the local camera pose.
+
+\subsection*{Coordinate-system difference}
+Gource's layout is Z-up: the repository occupies the XY plane, the tabletop normal/up is $+Z$, and the default
+forward direction towards the tabletop is $+Y$. WebXR reference spaces are Y-up: the viewer initially looks
+along $-Z$, $+X$ is right and $+Y$ is the floor/up normal. Both frames are right-handed, so the conversion must
+be a proper rotation; the old code tipped the rig by $+90^\circ$ about X but then mixed this with fixed camera
+views and roll removal rather than a general pose/locomotion pipeline.
+
+\subsection*{Existing controls and coexistence}
+Desktop mouse/keyboard, gamepad and gyroscope controls are opt-in and independent of WebXR. Page AR (camera
+video behind a transparent WebGL canvas) and WebXR AR passthrough (transparent clear colour with hidden gradient
+backdrop) already existed. The new design preserves these systems and explicitly suspends the gamepad/gyroscope
+camera update while \texttt{renderer.xr.isPresenting} is true.
+
+\section{New architecture}
+
+The implementation preserves the existing simulation, renderer, timeline, export, music, page AR and desktop
+camera systems. New or substantially changed modules are:
+
+\begin{longtable}{>{\ttfamily}p{0.29\linewidth}p{0.63\linewidth}}
+\toprule
+\normalfont Module & Responsibility after this work \\
+\midrule
+\texttt{src/render/xr-coordinates.ts} & Single source of truth for Y-up $\leftrightarrow$ Z-up vector and
+quaternion conversion, yaw, heading, displacement and look-at yaw maths. \\
+\texttt{src/render/xr-locomotion.ts} & Pure/testable physical locomotion class (\texttt{XrLocomotion}),
+movement-scale/sensitivity clamping, calibration origin, rebasing, recentering, bounded-floor polygon extraction,
+virtual boundary circle construction and boundary proximity evaluation. \\
+\texttt{src/render/xr.ts} & Native WebXR session manager rewritten around real \texttt{XRFrame} viewer-pose
+sampling, reference-space probing/fallback, reset/visibility/end event handling, tracking state machine,
+locomotion application to the player rig, boundary visualisation and complete state restoration. \\
+\texttt{src/engine/engine.ts} & Skips desktop camera controllers during XR, passes the current \texttt{XRFrame}
+to \texttt{XrSession.updateTracking}, updates the player rig and lets Three pose the headset camera; calls
+\texttt{updateCamera} before scene layers/gaze UI; exposes recalibration, recentering and XR dolly methods;
+extends XR screen commands. \\
+\texttt{src/engine/controller.ts} & Clamps/persists XR movement and boundary settings, routes XR UI commands,
+exposes recalibration/recentering/dolly and pushes settings getters to the XR session. \\
+\texttt{src/state/store.ts} & Adds XR tracking state/message, reference space, calibration flag, bounded-floor
+flag, boundary source/warning/distance and persisted movement/boundary settings. \\
+\texttt{src/render/xr-screen.ts} & Adds the in-scene \textbf{XR} settings tab (tracking status, recalibrate,
+recenter, movement sensitivity/scale cycles, boundary toggle/radius/warning), tracking status in the header and
+new screen actions. \\
+\texttt{src/ui/StageView.vue} & Capability probing updates tracking status; shows live tracking label and
+boundary warning; shows Recalibrate and Reset view during XR sessions. \\
+\texttt{src/ui/SettingsPanel.vue} & Adds Settings $\to$ Camera $\to$ WebXR 6DoF tracking \& locomotion with
+status, entry/exit, recalibration, recentering, movement sliders and boundary controls; hides controls when
+WebXR is unsupported and explains the user-defined boundary when bounded-floor is unavailable. \\
+\texttt{tests/xr-coordinates.test.ts} & Conversion, handedness, quaternion and movement direction tests. \\
+\texttt{tests/xr-locomotion.test.ts} & Calibration, 1:1/scaled displacement, continuity on scale change,
+recalibration, recentering and boundary maths tests. \\
+\texttt{tests/xr.test.ts} & Capability, lifecycle, reference-space fallback, pose sampling, tracking
+loss/limited/recovery, resets, visibility, boundaries and restoration tests. \\
+\bottomrule
+\end{longtable}
+
+The architecture keeps the player rig (\texttt{framing.rig}), the headset camera (\texttt{framing.camera}, child
+of the rig) and the tabletop root (\texttt{framing.root}) as separate responsibilities. The camera's local
+transform is owned exclusively by Three.js/WebXR; Gource only changes the rig transform and the tabletop root
+transform at session framing time.
+
+\section{Native WebXR integration}
+
+\subsection{Session modes and capability detection}
+\texttt{navigator.xr} is read defensively. \texttt{isXrSupported()} probes \texttt{immersive-vr};
+\texttt{isArSupported()} probes \texttt{immersive-ar}. Both treat missing APIs or rejected promises as
+unsupported. The stage probes both once on mount and updates the store; the VR and XR AR buttons are disabled with
+clear explanatory titles when unsupported, and Settings shows an unavailable message instead of controls.
+
+\texttt{XrSession.enter(mode)} requests either \texttt{immersive-vr} or \texttt{immersive-ar} with
+\texttt{requiredFeatures: []} and optional features \texttt{local-floor}, \texttt{bounded-floor} and
+\texttt{unbounded}. No capability is assumed simply because \texttt{navigator.xr} exists. Session startup failures
+(permission denial, unsupported mode, missing reference space, \texttt{setSession} failure, runtime error) are
+translated into actionable sentences, and no partially active XR state is left behind.
+
+\subsection{Immersive VR}
+VR sessions request real viewer position and orientation from WebXR and use Three's existing stereo XR rendering
+pipeline (one view per eye, eye-specific projection matrices and viewports). The tabletop is scaled to fit a
+1.5\,m-wide table, centred in the room and raised to 0.75\,m above the virtual floor; the player starts on the
+virtual floor at the standoff distance in front of the table. Head movement is reflected immediately because the
+headset camera keeps the platform's local pose. Physical movement is translated through the locomotion system.
+Near/far clipping planes are set to 0.05\,m and 500\,m while presenting and restored on exit.
+
+\subsection{Immersive AR}
+AR sessions use the same session manager, locomotion, boundaries and in-scene UI. The renderer was already
+created with an alpha channel; in AR mode the gradient backdrop is hidden and the colour buffer is cleared to
+alpha 0 so the platform compositor shows real-world passthrough around the repository spheres and lines. Viewer
+pose and positional tracking come from the platform's AR implementation through WebXR; no camera-based custom
+tracking or accelerometer integration is implemented. AR availability is not assumed for all smartphones.
+
+\subsection{Viewer pose sampling and rendering order}
+For each presenting frame:
+
+\begin{enumerate}
+  \item Three's XR animation loop advances and obtains the frame.
+  \item \texttt{Engine.tick(now, frame)} skips desktop gamepad/gyroscope camera updates and calls
+        \texttt{xr.updateTracking(frame, dt)}.
+  \item \texttt{XrSession.updateTracking} calls \texttt{frame.getViewerPose(activeReferenceSpace)} once, reads the
+        finite position and quaternion from \texttt{pose.transform}, records \texttt{pose.emulatedPosition}, and
+        feeds the pose to calibration, recovery logic and locomotion. The same sample is reused for boundary
+        evaluation.
+  \item The player rig transform is updated (no camera local pose writes).
+  \item \texttt{renderer.webgl.xr.updateCamera(rig.camera)} lets Three compute the camera's local transform and
+        world matrices relative to the new rig; stereo eye cameras and projections come from the XR views.
+  \item Scene layers, in-scene UI/gaze update, and \texttt{renderer.render} draw the frame; Three's render path
+        uses the XR array camera for eye-specific stereo rendering.
+\end{enumerate}
+
+A compatibility fallback reads Three's \texttt{renderer.xr.getCamera()} pose when a host does not expose the frame
+to the animation callback; real WebXR browsers always pass the frame and use the direct \texttt{XRFrame} path.
+Only one sample is taken per frame in our code.
+
+\section{Reference-space handling}
+
+Reference spaces are probed immediately after session creation in preference order:
+
+\begin{itemize}
+  \item \textbf{VR}: \texttt{local-floor} (preferred floor-relative room-scale space) $\to$ \texttt{bounded-floor}
+        $\to$ \texttt{local} $\to$ \texttt{unbounded}.
+  \item \textbf{AR}: \texttt{local} (viewer-relative, widely supported by AR runtimes) $\to$ \texttt{local-floor}
+        $\to$ \texttt{bounded-floor} $\to$ \texttt{unbounded}.
+\end{itemize}
+
+Each candidate is requested with \texttt{session.requestReferenceSpace(type)} until one succeeds. If a usable
+space cannot be resolved, the session is ended immediately and an explanatory error is shown. When
+\texttt{local-floor} succeeds, \texttt{bounded-floor} is additionally requested for its \texttt{boundsGeometry};
+if it is unavailable or has fewer than three valid points, bounded bounds are treated as unavailable. The chosen
+type is passed to Three's \texttt{setReferenceSpaceType}, and after \texttt{setSession} resolves the probed space
+is shared with Three through \texttt{setReferenceSpace} when available, so the application and renderer use the
+same space and reset origin. Reset listeners are attached to the active and bounded spaces. Spaces are cleared
+and listeners removed on session end/dispose.
+
+\section{Coordinate-system conversion}
+
+\subsection{Rotation}
+The conversion is the proper rotation $R = R_x(+90^\circ)$:
+
+\begin{equation}
+  (x,y,z)_{\mathrm{XR}} \;\longmapsto\; (x,-z,y)_{\mathrm{Gource}},\qquad
+  R = \begin{pmatrix}1&0&0\\0&0&-1\\0&1&0\end{pmatrix},\quad \det R = +1.
+\end{equation}
+
+Forward $(-Z)_{\mathrm{XR}} \mapsto +Y_{\mathrm{Gource}}$, right $+X \mapsto +X$, up $+Y \mapsto +Z$. Handedness
+is preserved (no reflection). Positions are converted with
+\texttt{xrVectorToGource} and the inverse \texttt{gourceVectorToXr}; vectors are rotated by quaternions rather
+than Euler angles.
+
+\subsection{Quaternions and rig transform}
+For a player yaw around Gource $+Z$, $q_{\mathrm{yaw}}$, the rig orientation is
+$q_{\mathrm{rig}} = q_{\mathrm{yaw}}\,R$. The headset camera stays a child of the rig and keeps its tracked
+local quaternion $q_{\mathrm{XR}}$ and local position $p_{\mathrm{XR}}$, never modified by Gource. The camera
+world transform is therefore
+
+\begin{align}
+  q_{\mathrm{cam,world}} &= q_{\mathrm{rig}}\,q_{\mathrm{XR}},\\
+  p_{\mathrm{cam,world}} &= p_{\mathrm{rig}} + q_{\mathrm{rig}}\,p_{\mathrm{XR}}.
+\end{align}
+
+\texttt{xrQuaternionToGource(q)} returns $R\,q$ (left multiplication); its inverse left-multiplies $R^{-1}$.
+Because no Euler conversion or roll removal is used, physical left/right the yaw, up/down pitch and head roll
+are all preserved as full quaternion rotations. Look-at yaw for recentering is computed from the horizontal
+projection of the converted forward vector and the target direction, leaving pitch and roll untouched.
+
+\subsection{Assumptions and scope}
+The conversion reads WebXR positions as metres in the active reference space and applies the chosen movement
+multiplier in the Gource/Three scene metre scale. The tabletop root is centred/scaled into scene coordinates;
+boundary graphics are drawn at an explicit virtual floor height of 0.02\,m. All conversions are centralised in
+\texttt{xr-coordinates.ts}; no conversion logic is scattered through renderer layers or locomotion code.
+
+\section{Physical locomotion}
+
+\subsection{Origin, displacement and player rig}
+On the first valid pose the locomotion system stores the calibrated position and orientation
+$(p_0, q_0)$ in WebXR tracking space. For a later tracked pose $(p, q)$ and effective movement factor $M$:
+
+\begin{align}
+  \Delta_{\mathrm{g}} &= q_{\mathrm{yaw}}\,R\,(p - p_0),\\
+  p_{\mathrm{rig}} &= p_{\mathrm{base}} + (M-1)\,\Delta_{\mathrm{g}},\\
+  p_{\mathrm{cam,world}} &= p_{\mathrm{base}} + q_{\mathrm{yaw}}\,R\left(p_0 + M(p-p_0)\right).
+\end{align}
+
+At $M=1$ the rig base remains fixed and the camera's tracked local position moves with the user 1:1: physically
+walking forward/back, sideways or vertically moves the camera through the Gource scene in converted coordinates.
+For $M \ne 1$ the rig carries the excess displacement while the camera keeps its unmodified physical local pose,
+so the camera moves $M$ times the tracked displacement without fabricating head movement. Calibration chooses
+\texttt{baseRigPosition} so the camera lands at the preset camera placement at the first pose. Vertical floor
+support from \texttt{local-floor} preserves real eye height; viewer-relative spaces without a floor use a
+documented 1.6\,m virtual floor offset at the rig base while retaining vertical tracking deltas.
+
+\subsection{Calibration, recalibration, recovery and recentering}
+\begin{itemize}
+  \item \textbf{Calibrate:} stores origin position/orientation and computes base rig position from a desired
+        camera placement and yaw facing the preset target.
+  \item \textbf{Recalibrate position:} resets origin position/orientation to the current pose and sets the base
+        rig position to the current rig position, so the virtual camera does not jump. Subsequent movement is
+        measured from the new origin.
+  \item \textbf{Reference-space reset:} on a \texttt{reset} event the status switches to recovering, bounded
+        polygon is refreshed, and on the next valid pose the origin is re-anchored to the new reference
+        coordinates while keeping the old virtual camera position and heading continuous.
+  \item \textbf{Tracking loss/recovery:} a null/throwing pose marks tracking lost and keeps the last rig/view
+        stable. The first valid pose after loss is treated as recovery: it re-anchors at the old camera
+        position/heading, reports ``Recovering'', and only the next valid frame returns to normal tracking.
+  \item \textbf{Reset/recenter view:} repositions the player anchor to the selected Origin/Gource/Top view
+        preset and yaw-faces the table/activity target while keeping the tracked head orientation (pitch/roll).
+  \item \textbf{Recenter menu:} the existing trigger/click/Recenter control only moves the floating dashboard
+        in front of the user.
+  \item \textbf{Zoom $+/-$:} dollies the player anchor along the current view direction without modifying the
+        headset local pose.
+\end{itemize}
+
+\subsection{Movement scale and sensitivity}
+Two persisted settings are exposed in Settings $\to$ Camera and the in-scene XR tab:
+\texttt{xrMovementSensitivity} (0.25--3$\times$, default 1) and \texttt{xrMovementScale} (0.25--8$\times$, default
+1). The effective factor is their clamped product. When the factor changes during an active session,
+\texttt{XrLocomotion.update} rebases the origin at the current tracked pose and the base rig position at the
+current rig position before applying the new scale, so the rendered view cannot jump; subsequent movement uses
+the new factor. Invalid values are clamped to safe ranges and persisted with the other settings.
+
+\section{Play-area boundaries}
+
+\subsection{Bounded-floor platform bounds}
+When \texttt{bounded-floor} is requested successfully, \texttt{boundsGeometry} rigid transforms are converted to a
+horizontal $(x,z)$ polygon in the reference space. The polygon is drawn as a closed line loop on the virtual floor
+(0.02\,m above the floor plane), transformed through the current player rig so it surrounds the user's physical
+area. Each tracked pose is evaluated against the polygon (point-in-polygon plus minimum distance to every edge).
+With a configurable warning margin (0--2\,m, default 0.3\,m), the boundary line is blue for a platform boundary,
+amber when inside but within the margin, and red when outside; store state exposes source, warning and distance,
+and desktop/XR status UI shows proximity warnings. A bounded-floor reset re-reads the bounds.
+
+\subsection{User-defined virtual boundary and honesty}
+If bounded-floor bounds are unavailable or empty, no guardian data is fabricated. Instead the user can configure
+an optional circular virtual boundary of radius 0.5--10\,m around the calibration origin; it is drawn in a
+distinct violet colour and labelled in the UI as a \emph{user-defined virtual boundary, not an operating-system
+guardian}. The visualisation can be disabled; warnings clear when hidden. Because no artificial joystick walking
+is added, the locomotion system does not force physical movement, and the proximity warning discourages unsafe
+movement beyond the configured boundary.
+
+\section{Tracking state and XR user interface}
+
+The tracking state machine exposes: \texttt{unavailable} (Not available), \texttt{ready} (Ready),
+\texttt{starting} (Session starting), \texttt{tracking} (Tracking), \texttt{limited} (Tracking limited when
+\texttt{emulatedPosition} is reported), \texttt{lost} (Tracking lost), \texttt{recovering} (Recovering after
+reset/recovery/visibility/calibration) and \texttt{ended} (Session ended). A human-readable message records the
+reference space and 6DoF/limited status. Desktop and in-scene UI display it.
+
+\paragraph{Desktop/mobile UI.}
+The stage toolbar offers VR, XR AR, page AR, Exit, Recalibrate and Reset view controls with disabled-state titles
+when unsupported. Settings $\to$ Camera includes a WebXR section that shows status, reference space, calibration
+and bounded-floor availability, entry/exit, recalibrate/recenter buttons, movement sensitivity/scale sliders,
+boundary visibility toggle, virtual boundary radius (only when bounded-floor is unavailable with the
+user-defined disclaimer), warning distance and live boundary warning/distance. When neither VR nor AR is
+supported, only an unavailable explanation is shown.
+
+\paragraph{In-headset UI.}
+The existing gaze+dwell dashboard is preserved completely. The header shows mode and tracking state. A new
+\textbf{Settings $\to$ XR} tab provides Recalibrate position, Reset/recenter view, cycle controls for movement
+sensitivity, movement scale, virtual boundary radius and boundary warning, a boundary visualisation toggle, and
+status lines for tracking, reference space and play-area source/warning. Unsupported controls are not invented;
+AR/VR switching and exit remain explicit.
+
+\section{Session lifecycle and error handling}
+
+\texttt{XrSession.enter} cleans all per-session state first, requests the session, probes spaces, captures the
+previous renderer flag, rig/root/camera transforms, camera parent and camera state (up, near, far, fov, aspect,
+zoom), attaches the rig, frames the tabletop, applies XR clipping, sets the Three session and shares the
+reference space. Failure at any step ends the session, restores saved state and leaves
+\texttt{store.ui.xrActive=false}. Event listeners are registered only after success and removed on exit/end/
+dispose: \texttt{end}, \texttt{select}, \texttt{visibilitychange} on the session, and \texttt{reset} on active and
+bounded reference spaces. Disposal marks the session disposed and ignores further entry attempts.
+
+Unexpected pose exceptions are caught as tracking loss with the error text in the status message. Visibility
+hidden suspends/resumes with recovering status. Session ending by the runtime asynchronously restores state;
+defensive restore in \texttt{exit()} makes hostile or fake session implementations safe. On restore, boundary line
+geometry/material is removed and disposed, calibration/locomotion locator and stale pose are reset, store XR
+flags/tracking/calibration/boundary state are reset (tracking becomes ``Session ended''), renderer XR flag is
+restored, the camera is re-parented to its original parent with exact transform/camera state, and rig/root
+transforms are restored. Re-entering creates a fresh calibration and no stale origin survives. Tests verify
+restoration and re-entry.
+
+\section{Existing controls and compatibility}
+
+Desktop mouse/touch orbit/pan/zoom and keyboard shortcuts are untouched. Page AR is untouched except for
+coexistence with XR. During presenting, \texttt{Engine.tick} skips the regular gamepad/gyroscope camera update so
+the old orientation controller cannot compete with WebXR, and the headset camera local pose is never overwritten
+by gyroscope code. After exit, the saved camera/control state is restored and the normal control update resumes
+outside WebXR. The gyroscope controller remains attached only according to its own toggle and works unchanged
+outside sessions. Exports and live recordings continue to ignore XR state; while exporting/recording the normal
+opaque backdrop is forced even if page AR is active. Ordering of the tabletop root/scene layers and all existing
+visualisation settings, timeline, simulation effects, music and activity charts are unchanged.
+
+\section{Performance considerations}
+
+\begin{itemize}
+  \item The existing Three.js XR animation loop is reused; no second render loop was introduced.
+  \item \texttt{XrSession} allocates pose/scratch vectors and quaternions once; per-frame sampling reuses them.
+  \item One \texttt{XRFrame.getViewerPose} sample is taken per frame in application code and reused for
+        locomotion and boundary evaluation; Three's mandatory renderer pose path remains the only render path.
+  \item Boundary polygon vertices are cached: bounded-floor polygons are updated only on space acquisition/reset;
+        the virtual circle is rebuilt only when its origin or radius changes. The line geometry/attribute/buffer
+        are created once and reused, with only the small point buffer updated for the visualisation.
+  \item Rig transform comparison avoids redundant matrix updates when unchanged (e.g.\ 1:1 stationary rig);
+        no expensive per-frame tree or scene recomputation was added.
+  \item Tracking messages/status are updated only when changed in the reactive store; XR frame dt is passed
+        through the existing clamp and works at any headset refresh rate.
+\end{itemize}
+
+\section{Automated test results}
+
+The test suite, type checker and production build were run after the implementation. Results at the time of
+writing:
+
+\begin{longtable}{p{0.36\linewidth}p{0.56\linewidth}}
+\toprule
+Command & Result \\
+\midrule
+\texttt{npm test} & 39 test files passed; \textbf{560 tests passed}. New coverage includes coordinate conversion
+(axes, handedness, quaternion look directions/roll, scaled/yaw displacement), locomotion (calibration origin,
+1:1/scaled displacement, local pose untouched, continuity on scale change, recalibration, recenter, boundaries),
+WebXR capability detection, VR/AR session lifecycle, reference-space preference/fallback/unavailable-space
+failure, permission/start errors, \texttt{setSession} rollback, end-event restore of transforms/camera
+state/listeners, XRFrame pose sampling, walking directions/rotation, sensitivity/scale, dolly, presets, reference
+resets, tracking loss/limited/recovery, visibility suspend/resume, bounded-floor and virtual boundaries/warnings,
+cleanup/re-entry, page AR capture/release/transparency, UI tracking/movement/boundary controls and controller
+setting clamps/cycle commands. \\
+\texttt{npm run typecheck} & Passed (no TypeScript errors). \\
+\texttt{npm run build} & Passed (production Vite bundle built into \texttt{dist/}). \\
+\texttt{pdflatex docs/webxr\_6dof\_locomotion.tex} (twice) & Compiled successfully to the report PDF (see archive). \\
+\bottomrule
+\end{longtable}
+
+Existing tests were preserved and adapted where old fixed-camera WebXR expectations were replaced by the new
+native tracking/locomotion behaviour. Manual hardware testing was not possible in the development environment
+(no VR headset or AR-capable smartphone available); automated tests use comprehensive mocked WebXR APIs and
+must not be treated as proof of hardware compatibility.
+
+\section{Hardware testing results and manual procedure}
+
+\paragraph{Hardware validation performed:} \textbf{none}. No VR headset, AR headset or AR-capable smartphone was
+available in this environment. The implementation is validated by automated tests, type checking, production
+build and code-level lifecycle review only. The following practical procedure is documented in the README for
+on-device verification:
+
+\begin{enumerate}
+  \item \textbf{Desktop browser without WebXR}: open the HTTPS site; confirm VR/XR AR disabled with reasons,
+        unavailable message in Settings, and unchanged mouse/keyboard/gamepad/gyroscope controls.
+  \item \textbf{Compatible VR headset}: enter VR, verify stereo, status Tracking and reference space (normally
+        \texttt{local-floor}); walk/turn/tilt, verify 1:1 movement and untouched local pose.
+  \item \textbf{Smartphone with immersive AR}: enter XR AR over HTTPS, verify passthrough and native tracking;
+        verify unsupported phones show clear disabled-state reasons; separately test page AR camera overlay.
+  \item \textbf{Orientation-only device}: verify status ``Tracking limited'' and orientation-only message while
+        head rotation works without accelerometer integration.
+  \item \textbf{Exit and re-entry}: exit via toolbar/in-scene/OS; verify exact desktop camera/clipping/FOV/control
+        restoration, Session ended status, listener cleanup and fresh calibration on re-entry.
+  \item \textbf{Tracking interruption/recovery}: occlude sensors or leave tracking; confirm Lost $\to$ Recovering
+        $\to$ Tracking without a camera jump.
+  \item \textbf{Physical movement in all directions}: walk forward/back, sideways, vertically, look left/right,
+        up/down, roll/tilt; test sensitivity/scale changes mid-session without jumps; test Recalibrate and
+        Reset/recenter view.
+  \item \textbf{Play-area boundaries}: on bounded-floor devices approach edge and observe amber/red warnings; on
+        devices without bounds test the user-defined virtual radius disclaimer/toggle.
+  \item \textbf{Coordinate correctness}: cross-check movement axes against the desktop Gource view (forward,
+        right, up, yaw, pitch, roll).
+\end{enumerate}
+
+\section{Known limitations}
+
+\begin{itemize}
+  \item WebXR support, 6DoF quality, floor alignment, AR passthrough and bounded-floor availability depend on the
+        device runtime and browser. iOS Safari and many smartphones do not expose immersive WebXR; those devices
+        can still use page AR or the normal desktop/mobile experience.
+  \item Orientation-only / emulated-position devices are labelled limited; Gource does not estimate missing
+        position by integrating accelerometers or other sensors.
+  \item Without WebXR bounded-floor bounds, the visual boundary is explicitly user-defined and is not an OS
+        guardian. Devices exposing no bounds cannot provide native guardian geometry.
+  \item AR passthrough is delegated to the WebXR runtime's compositor; no custom camera texture tracking is
+        implemented (and none is required for platform-passive AR).
+  \item Real graphical rendering, stereo correctness, headset tracking accuracy, controller input, ARCore/AR
+        device behaviour and browser permission UX were not hardware-validated in this environment.
+  \item The existing Three.js WebXR pipeline internally requests the viewer pose again for stereo eye views;
+        application-level pose sampling is single and reused. A future Three.js API exposing the already-sampled
+        pose could remove the runtime's duplicate internal lookup without changing this architecture.
+\end{itemize}
+
+\end{document}

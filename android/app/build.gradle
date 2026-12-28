@@ -1,0 +1,121 @@
+plugins {
+    id 'com.android.application'
+}
+
+def webRoot = rootProject.projectDir.parentFile
+def webDist = new File(webRoot, 'dist')
+def generatedAssetsDir = file("$buildDir/generated/webGourceAssets")
+
+// package.json is the single source of truth for the app version.
+def webPackage = new groovy.json.JsonSlurper().parse(new File(webRoot, 'package.json'))
+def appVersionName = webPackage.version.toString()
+def appVersionMatch = appVersionName =~ /^(\d+)\.(\d+)\.(\d+)/
+if (!appVersionMatch.matches()) {
+    throw new GradleException("package.json version must start with MAJOR.MINOR.PATCH (got '${appVersionName}')")
+}
+// Android versionCode: 1.2.3 -> 10203 (major*10000 + minor*100 + patch).
+def appVersionCode = appVersionMatch.group(1).toInteger() * 10000 +
+        appVersionMatch.group(2).toInteger() * 100 +
+        appVersionMatch.group(3).toInteger()
+
+// Release signing is configured locally via android/keystore.properties + a keystore
+// under android/keystore/ (both git-ignored). Without them, release builds stay unsigned.
+def keystoreProperties = new Properties()
+def keystorePropertiesFile = rootProject.file('keystore.properties')
+if (keystorePropertiesFile.exists()) {
+    keystorePropertiesFile.withInputStream { keystoreProperties.load(it) }
+}
+def hasReleaseSigning = keystorePropertiesFile.exists() && keystoreProperties['storeFile']
+
+android {
+    namespace 'com.hdlopesrocha.webgource'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'com.hdlopesrocha.webgource'
+        minSdk 26
+        targetSdk 35
+        versionCode appVersionCode
+        versionName appVersionName
+        resourceConfigurations += ['en']
+    }
+
+    signingConfigs {
+        release {
+            if (hasReleaseSigning) {
+                storeFile rootProject.file(keystoreProperties['storeFile'])
+                storePassword keystoreProperties['storePassword']
+                keyAlias keystoreProperties['keyAlias']
+                keyPassword keystoreProperties['keyPassword']
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            if (hasReleaseSigning) {
+                signingConfig signingConfigs.release
+            }
+        }
+        debug {
+            versionNameSuffix '-debug'
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    sourceSets {
+        main {
+            assets.srcDirs += [generatedAssetsDir]
+        }
+    }
+
+    packaging {
+        resources {
+            excludes += ['META-INF/*']
+        }
+    }
+
+    testOptions {
+        unitTests.returnDefaultValues = true
+    }
+}
+
+dependencies {
+    testImplementation 'junit:junit:4.13.2'
+}
+
+// Build the Vue/Vite web app, then bundle dist/ into the APK's assets/www.
+// Use -PskipWebBuild to reuse an existing dist/ folder.
+def buildWebApp = tasks.register('buildWebApp', Exec) {
+    group = 'web gource'
+    description = 'Builds the Vue web app (npm run build) into dist/'
+    workingDir webRoot
+    commandLine 'npm', 'run', 'build'
+    onlyIf { !project.hasProperty('skipWebBuild') }
+}
+
+def syncWebAssets = tasks.register('syncWebAssets', Sync) {
+    group = 'web gource'
+    description = 'Copies the built web app into generated Android assets'
+    dependsOn buildWebApp
+    from(webDist) {
+        exclude '**/.DS_Store'
+        exclude '**/*.apk'
+    }
+    into new File(generatedAssetsDir, 'www')
+    doFirst {
+        if (!new File(webDist, 'index.html').exists()) {
+            throw new GradleException("Web build not found at ${webDist}. Run 'npm run build' in ${webRoot} first (or drop -PskipWebBuild).")
+        }
+    }
+}
+
+tasks.matching { it.name == 'preBuild' }.configureEach {
+    dependsOn(syncWebAssets)
+}

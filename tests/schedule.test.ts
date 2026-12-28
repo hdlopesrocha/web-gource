@@ -98,6 +98,53 @@ describe('buildSchedule', () => {
     expect(empty.indexAt(1)).toBe(-1)
   })
 
+
+  it('stretches and compresses the schedule to an exact target duration', () => {
+    const commits = Array.from({ length: 12 }, (_, index) => commit(index, Date.UTC(2022, 0, 1) + index * DAY))
+    const base = buildSchedule(commits)
+    const target = buildSchedule(commits, { targetDuration: 97.5 })
+    expect(target.duration).toBe(97.5)
+    expect(target.count).toBe(12)
+    expect(target.times[0]).toBe(0)
+    for (let index = 1; index < target.count; index += 1) {
+      expect(target.times[index]).toBeGreaterThan(target.times[index - 1])
+    }
+    expect(target.times[target.count - 1]).toBeLessThan(target.duration)
+    // Relative event placement is preserved by the uniform scale.
+    expect(target.times[5] / target.duration).toBeCloseTo(base.times[5] / base.duration, 10)
+    // Date lookup stays exact at the scaled commit times.
+    expect(target.realTimeAt(target.times[5])).toBeCloseTo(commits[5].timestamp, 3)
+    expect(target.simTimeAtRealTime(commits[8].timestamp)).toBeCloseTo(target.times[8], 4)
+    expect(target.activity(8, commits).reduce((sum, bucket) => sum + bucket.commits, 0)).toBe(12)
+  })
+
+  it('keeps a target duration across appends and drops it when removed', () => {
+    const head = Array.from({ length: 8 }, (_, index) => commit(index, Date.UTC(2022, 0, 1) + index * DAY))
+    const tail = Array.from({ length: 4 }, (_, index) => commit(8 + index, Date.UTC(2022, 2, 1) + index * DAY))
+    const target = 60
+    const first = buildSchedule(head, { targetDuration: target })
+    const extended = buildSchedule([...head, ...tail], {}, first)
+    expect(first.duration).toBe(target)
+    expect(extended.duration).toBe(target)
+    expect(extended.count).toBe(12)
+    for (let index = 1; index < extended.count; index += 1) {
+      expect(extended.times[index]).toBeGreaterThan(extended.times[index - 1])
+    }
+
+    const pacing = buildSchedule([...head, ...tail], { targetDuration: undefined })
+    expect(pacing.duration).not.toBe(target)
+    expect(pacing.duration).toBeGreaterThan(0)
+  })
+
+  it('matches the target for a single commit and ignores invalid targets', () => {
+    const single = buildSchedule([commit(0, Date.UTC(2020, 0, 1))], { targetDuration: 45 })
+    expect(single.duration).toBe(45)
+    expect(single.times[0]).toBe(0)
+    const fallback = buildSchedule([commit(0, Date.UTC(2020, 0, 1))], { targetDuration: 0 })
+    expect(fallback.duration).toBeGreaterThan(0)
+    expect(fallback.duration).not.toBe(45)
+  })
+
   it('buckets activity in simulated time', () => {
     const commits = Array.from({ length: 20 }, (_, index) => commit(index, Date.UTC(2023, 0, 1) + index * DAY, index, 0))
     const schedule = buildSchedule(commits)

@@ -1,0 +1,4 @@
+// Web Gource — Android WebView shell around the bundled web app with native platform bridges.
+plugins {
+    id 'com.android.application' version '8.8.1' apply false
+}

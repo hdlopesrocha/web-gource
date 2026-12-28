@@ -2,19 +2,22 @@ import type { ChangeKind, TimelineAuthor, TimelineCommit, TimelineFileChange } f
 import {
   addVec,
   depthOfPath,
-  dirRadiusFor,
   directoryOffset,
-  fileArea,
   fileOffset,
   GOURCE,
-  hashOffset,
+  gourceApplyForces,
+  gourceDirRadius,
+  gourceInitialPosition,
+  gourceMoveDir,
+  gourceParentRadius,
+  gourceStepFile,
+  gourceUpdateFilePositions,
   hashUnit,
   LAYOUT,
   ORIGIN,
-  placeFilesInRings,
-  relaxDirectories,
   splitPath,
-  type ForceNode,
+  type GourceDirNode,
+  type Vec2,
   type Vec3,
 } from './layout'
 
@@ -220,11 +223,19 @@ export class Simulation {
   private movedNodes: number[] = []
   /** Directories whose layout must be refreshed after the current commit. */
   private pendingReflow = new Set<number>()
-  /** Reused buffer for the directory relaxation, and the directory count it holds. */
-  private forceBuffer: ForceNode[] = []
+  /** Gource file local position/destination relative to parent, indexed by node id. */
+  private fileLocal: Vec2[] = []
+  private fileDest: Vec2[] = []
+  /** Whether a directory contains any visible file in its subtree (Gource non-empty). */
+  private dirActive: boolean[] = []
+  /** Own files of each directory that are still easing towards their ring slot. */
+  private movingFilesByDir: Set<number>[] = []
+  /** Reused Gource directory force entries, indexed by node id. */
+  private forceBuffer: GourceDirNode[] = []
+  private forceByNodeId: (GourceDirNode | undefined)[] = []
   private forceBufferDirCount = -1
   private dirCount = 0
-  /** Reflow file rings when files appear, disappear or change size. */
+  /** Follow Gource's dynamic folder/file physics. */
   dynamicLayout = true
   /** Reference size for the circle scale (95th percentile of the snapshot). */
   private sizeReferenceBytes = 1024
@@ -312,6 +323,13 @@ export class Simulation {
     this.maxChangeStrength = 1
     this.movingNodes.clear()
     this.movedNodes = []
+    this.pendingReflow.clear()
+    this.fileLocal = []
+    this.fileDest = []
+    this.dirActive = []
+    this.movingFilesByDir = []
+    this.forceBuffer = []
+    this.forceByNodeId = []
     this.activitySamples = []
     this.time = 0
     this.maxAppliedIndex = -1
@@ -328,9 +346,9 @@ export class Simulation {
       position: { ...ORIGIN },
       targetPosition: { ...ORIGIN },
       radius: LAYOUT.dirRadius * LAYOUT.rootRadius,
-      clusterRadius: dirRadiusFor(0),
-      ownDiscRadius: GOURCE.minOwnRadius,
-      contentRadius: LAYOUT.dirRadius,
+      clusterRadius: gourceDirRadius(0),
+      ownDiscRadius: gourceParentRadius(0),
+      contentRadius: 0,
       subtreeArea: 0,
       positionInitialized: true,
       sizeBytes: 0,
@@ -346,91 +364,217 @@ export class Simulation {
     }
     this.nodeList.push(root)
     this.nodeByPath.set('', root)
+    this.fileLocal[0] = { x: 0, y: 0 }
+    this.fileDest[0] = { x: 0, y: 0 }
+    this.dirActive[0] = false
+    this.movingFilesByDir[0] = new Set<number>()
     this.dirCount = 1
     this.forceBufferDirCount = -1
     this.firstToggle[0] = 0
   }
 
+  /** Keep the parallel per-node physics arrays aligned with nodeList. */
+  private ensurePhysicsSize(): void {
+    while (this.fileLocal.length < this.nodeList.length) {
+      this.fileLocal.push({ x: 0, y: 0 })
+      this.fileDest.push({ x: 0, y: 0 })
+      this.dirActive.push(false)
+      this.movingFilesByDir.push(new Set<number>())
+      this.forceByNodeId.push(undefined)
+    }
+  }
+
+  private markMoved(id: number): void {
+    this.movedNodes.push(id)
+  }
+
+  /** True when a directory contains at least one visible file in its subtree. */
+  private isDirActive(id: number): boolean {
+    return this.dirActive[id] === true
+  }
+
   /* ------------------------------------------------------------------ *
-   * Dynamic layout — Gource's model
+   * Dynamic layout — faithful Gource physics
    * ------------------------------------------------------------------ */
 
   /**
-   * Radii of one directory: `sqrt(area) * padding`, exactly as Gource computes
-   * them (`RDirNode::calcRadius`).
+   * `RDirNode::calcRadius`.
    *
-   * `ownDiscRadius` is the area this directory's *own* files need (Gource's
-   * `parent_radius`), `clusterRadius` the area of its whole subtree. Everything
-   * scales with the square root of the content, which is why a deep tree stays
-   * compact instead of growing with every level of nesting.
+   * `dir_radius` (clusterRadius) uses the whole subtree area; `parent_radius`
+   * (ownDiscRadius) only counts this directory's own visible files. Files all
+   * reserve GOURCE.fileArea regardless of their visual sphere size, exactly as
+   * in Gource where every file has the same diameter.
    */
-  private computeDirRadii(dir: SimNode): void {
-    let ownArea = 0
-    let subtreeArea = 0
+  private computeDirRadii(dir: SimNode): boolean {
+    const previousOwn = dir.ownDiscRadius
+    const previousCluster = dir.clusterRadius
+    const previousActive = this.dirActive[dir.id] === true
+
+    let ownFileArea = 0
+    let childArea = 0
+    let active = false
     for (const childId of dir.children) {
       const child = this.nodeList[childId]
       if (!child || !child.visible) continue
       if (child.kind === 'file') {
-        const area = fileArea(child.radius)
-        ownArea += area
-        subtreeArea += area
-      } else {
-        subtreeArea += child.subtreeArea
+        ownFileArea += GOURCE.fileArea
+        active = true
+      } else if (child.kind === 'dir') {
+        childArea += child.subtreeArea
+        if (this.isDirActive(child.id)) active = true
       }
     }
-    dir.ownDiscRadius = Math.max(GOURCE.minOwnRadius, Math.sqrt(ownArea) * GOURCE.dirPadding)
-    dir.subtreeArea = subtreeArea
-    dir.clusterRadius = dirRadiusFor(subtreeArea)
+
+    dir.ownDiscRadius = gourceParentRadius(ownFileArea)
+    dir.subtreeArea = ownFileArea + childArea
+    dir.clusterRadius = gourceDirRadius(dir.subtreeArea)
+    this.dirActive[dir.id] = active
+
+    return (
+      Math.abs(previousOwn - dir.ownDiscRadius) > 1e-6 ||
+      Math.abs(previousCluster - dir.clusterRadius) > 1e-6 ||
+      previousActive !== active
+    )
   }
 
   /**
-   * Recompute the radii of a directory and of every ancestor. Returns true when
-   * any of them changed enough to matter.
+   * `RDirNode::updateFilePositions` + `calcFileDest`.
+   *
+   * Visible files of the directory take the fixed-diameter Gource ring slots in
+   * file-list order; hidden files get destination (0,0), which is what Gource
+   * sets for them. The actual eased movement is done in `gourceLogic`.
    */
-  private updateDirRadii(dirId: number): boolean {
-    let changed = false
-    let current = dirId
-    let guard = 0
-    while (current >= 0 && guard < 128) {
-      const dir = this.nodeList[current]
-      if (!dir || dir.kind === 'file') break
-      const own = dir.ownDiscRadius
-      const cluster = dir.clusterRadius
-      this.computeDirRadii(dir)
-      if (Math.abs(own - dir.ownDiscRadius) > 1e-3 || Math.abs(cluster - dir.clusterRadius) > 1e-3) changed = true
-      current = dir.parent
-      guard += 1
-    }
-    return changed
-  }
+  reflowDirectory(dirId: number): boolean {
+    if (!this.dynamicLayout) return false
+    const dir = this.nodeList[dirId]
+    if (!dir || dir.kind === 'file') return false
+    this.ensurePhysicsSize()
+    const movingFiles = this.movingFilesByDir[dirId] ?? new Set<number>()
+    this.movingFilesByDir[dirId] = movingFiles
 
-  /** Move a directory's own files with it, keeping their ring slots. */
-  private shiftOwnFiles(dir: SimNode, dx: number, dy: number): void {
+    let visibleOwnFiles = 0
+    for (const childId of dir.children) {
+      const child = this.nodeList[childId]
+      if (child && child.visible && child.kind === 'file') visibleOwnFiles += 1
+    }
+
+    const placements = gourceUpdateFilePositions(visibleOwnFiles)
+    let placementIndex = 0
+    let changed = false
+    let contentRadius = 0
+    const base = dir.position
+
     for (const childId of dir.children) {
       const child = this.nodeList[childId]
       if (!child || child.kind !== 'file') continue
-      child.targetPosition = { x: child.targetPosition.x + dx, y: child.targetPosition.y + dy, z: 0 }
-      this.movingNodes.add(child.id)
+      if (child.visible) {
+        const placement = placements[placementIndex]
+        placementIndex += 1
+        if (!placement) continue
+        const dest = { x: placement.x, y: placement.y }
+        const previous = this.fileDest[child.id] ?? { x: 0, y: 0 }
+        if (Math.abs(previous.x - dest.x) > 1e-6 || Math.abs(previous.y - dest.y) > 1e-6) changed = true
+        this.fileDest[child.id] = dest
+        const local = this.fileLocal[child.id] ?? { x: 0, y: 0 }
+        if (Math.abs(local.x - dest.x) > 1e-9 || Math.abs(local.y - dest.y) > 1e-9) {
+          movingFiles.add(child.id)
+        } else {
+          movingFiles.delete(child.id)
+        }
+        child.targetPosition = {
+          x: base.x + dest.x,
+          y: base.y + dest.y,
+          z: 0,
+        }
+        contentRadius = Math.max(contentRadius, Math.hypot(dest.x, dest.y) + child.radius)
+      } else {
+        // Hidden files in Gource keep the (0,0) destination.
+        movingFiles.delete(child.id)
+        this.fileDest[child.id] = { x: 0, y: 0 }
+        child.targetPosition = { x: base.x, y: base.y, z: 0 }
+      }
+    }
+
+    dir.contentRadius = contentRadius
+    return changed
+  }
+
+  /**
+   * Recompute radii and file-ring destinations for a directory and every
+   * ancestor, deepest first (Gource's `fileUpdated`/`nodeUpdated` recursion).
+   */
+  private updateDirChain(dirId: number): void {
+    if (!this.dynamicLayout) return
+    let current = dirId
+    let guard = 0
+    while (current >= 0 && guard < 512) {
+      const dir = this.nodeList[current]
+      if (!dir || dir.kind === 'file') break
+      this.computeDirRadii(dir)
+      this.reflowDirectory(current)
+      current = dir.parent
+      guard += 1
     }
   }
 
-  /** Move a whole subtree rigidly (used when a new folder takes its place). */
-  private offsetSubtree(node: SimNode, dx: number, dy: number): void {
-    for (const childId of node.children) {
-      const child = this.nodeList[childId]
-      if (!child) continue
-      child.targetPosition = { x: child.targetPosition.x + dx, y: child.targetPosition.y + dy, z: 0 }
-      this.movingNodes.add(child.id)
-      if (child.kind === 'dir') this.offsetSubtree(child, dx, dy)
+  /** Reflow the directories a commit changed. Forces run once per frame, as in Gource. */
+  reflowDirs(dirIds: Iterable<number>): void {
+    if (!this.dynamicLayout) return
+    for (const dirId of dirIds) this.updateDirChain(dirId)
+  }
+
+  /** Reflow one directory (and whatever its growth affects above it). */
+  reflowChain(dirId: number): void {
+    this.reflowDirs([dirId])
+  }
+
+  /** Put every node back on its path-derived position (static layout). */
+  resetToStaticLayout(): void {
+    this.ensurePhysicsSize()
+    for (const node of this.nodeList) {
+      if (node.kind === 'dir' && node.parent >= 0) {
+        const parent = this.nodeList[node.parent]
+        const target = addVec(parent.targetPosition, directoryOffset(node.path, depthOfPath(node.path)))
+        const dx = node.targetPosition.x - target.x
+        const dy = node.targetPosition.y - target.y
+        if (dx * dx + dy * dy < 0.0004) continue
+        node.targetPosition = target
+        this.movingNodes.add(node.id)
+      }
+    }
+    for (const node of this.nodeList) {
+      if (node.kind !== 'file') continue
+      const parent = this.nodeList[node.parent]
+      if (!parent) continue
+      const target = addVec(parent.targetPosition, fileOffset(node.path))
+      const dx = node.targetPosition.x - target.x
+      const dy = node.targetPosition.y - target.y
+      if (dx * dx + dy * dy < 0.0004) continue
+      node.targetPosition = target
+      this.movingNodes.add(node.id)
     }
   }
 
   /**
-   * Measure each project's tight enclosing radius from its volume root.
-   *
-   * The radius follows the actual placed nodes, not the area estimate, so the
-   * volume is as small as the current tree allows. The ring anchors use it to
-   * reserve exactly enough room for neighbouring project slots.
+   * Shift a whole subtree rigidly (multi-project volume anchors).
+   * Files are stored in world coordinates, so they shift with their directory.
+   */
+  private shiftSubtree(node: SimNode, dx: number, dy: number): void {
+    for (const childId of node.children) {
+      const child = this.nodeList[childId]
+      if (!child) continue
+      child.position = { x: child.position.x + dx, y: child.position.y + dy, z: 0 }
+      child.targetPosition = { x: child.targetPosition.x + dx, y: child.targetPosition.y + dy, z: 0 }
+      this.markMoved(child.id)
+      if (child.kind === 'dir') this.shiftSubtree(child, dx, dy)
+    }
+  }
+
+  /**
+   * Tight enclosing radius of each project volume, measured from the project
+   * root's current position. Multi-project anchoring is a web-gource extension
+   * around Gource's single-root physics: each project's internal tree is still
+   * positioned by the Gource forces.
    */
   private updateProjectVolumeRadii(): void {
     if (this.projectRoots.size === 0) return
@@ -445,11 +589,8 @@ export class Simulation {
         if (childId === undefined) break
         const child = this.nodeList[childId]
         if (!child || !child.visible) continue
-        const distance = Math.hypot(
-          child.targetPosition.x - node.targetPosition.x,
-          child.targetPosition.y - node.targetPosition.y,
-        )
-        radius = Math.max(radius, distance + child.radius)
+        const d = Math.hypot(child.position.x - node.position.x, child.position.y - node.position.y)
+        radius = Math.max(radius, d + child.radius)
         if (child.kind === 'dir') stack.push(...child.children)
         guard += 1
       }
@@ -457,14 +598,7 @@ export class Simulation {
     }
   }
 
-  /**
-   * Give every project a stable slot on a ring around the scene root.
-   *
-   * Slots are ordered by project key and evenly spaced. The ring is just large
-   * enough for the current volumes; it grows evenly when a project grows instead
-   * of letting volumes push each other around. A lone project sits at the
-   * centre.
-   */
+  /** Lay multi-project volumes on stable, evenly spaced ring slots. */
   private updateProjectAnchors(): void {
     const roots = [...this.projectRoots]
       .sort()
@@ -494,162 +628,59 @@ export class Simulation {
     }
   }
 
-  /** Move a project root to a slot, carrying its whole subtree. */
+  /** Move a project root to its ring slot, carrying its whole subtree. */
   private anchorProject(node: SimNode, x: number, y: number): void {
-    const dx = x - node.targetPosition.x
-    const dy = y - node.targetPosition.y
-    if (dx * dx + dy * dy < 1e-6) return
+    const dx = x - node.position.x
+    const dy = y - node.position.y
+    node.positionInitialized = true
+    if (dx * dx + dy * dy < 1e-9) {
+      node.targetPosition = { x, y, z: 0 }
+      return
+    }
+    node.position = { x, y, z: 0 }
     node.targetPosition = { x, y, z: 0 }
-    this.movingNodes.add(node.id)
-    this.offsetSubtree(node, dx, dy)
-  }
-
-  /** Collision body for a directory. Project roots are anchored, not collided. */
-  private collisionRadiusFor(node: SimNode): number {
-    return Math.max(node.clusterRadius, node.contentRadius, node.volumeRadius ?? 0)
-  }
-
-  /** True while a directory still has a subfolder without a starting position. */
-  private hasUninitialisedSubdir(dir: SimNode): boolean {
-    for (const childId of dir.children) {
-      const child = this.nodeList[childId]
-      if (child && child.kind === 'dir' && child.visible && !child.positionInitialized) return true
-    }
-    return false
+    this.markMoved(node.id)
+    this.shiftSubtree(node, dx, dy)
   }
 
   /**
-   * Lay out one directory the way Gource does.
-   *
-   * Files are grouped on concentric rings around their directory
-   * (`RDirNode::updateFilePositions`): ring radii step outwards by one file
-   * diameter and each ring holds as many files as its circumference allows.
-   * Subfolders keep the position the force relaxation gave them; a brand new one
-   * starts next to its parent with a hashed offset (`RDirNode::setInitialPosition`).
+   * One Gource update step: update bounds implicitly, apply forces to every
+   * directory from the current positions, then walk the tree pre-order moving
+   * directories, easing files and recursing into children.
    */
-  reflowDirectory(dirId: number): boolean {
-    if (!this.dynamicLayout) return false
-    const dir = this.nodeList[dirId]
-    if (!dir || dir.kind === 'file') return false
+  private stepGource(dt: number, updateFiles = true): void {
+    if (!this.dynamicLayout || this.nodeList.length === 0) return
+    const gdt = Math.min(Math.max(dt, 0), GOURCE.maxStep)
 
-    const files: SimNode[] = []
-    const subdirs: SimNode[] = []
-    for (const childId of dir.children) {
-      const child = this.nodeList[childId]
-      if (!child || !child.visible) continue
-      if (child.kind === 'file') files.push(child)
-      else if (child.kind === 'dir') subdirs.push(child)
+    if (this.projectRoots.size > 0) {
+      this.updateProjectVolumeRadii()
+      this.updateProjectAnchors()
     }
 
-    let changed = false
-    const base = dir.targetPosition
-
-    const placements = placeFilesInRings(
-      files.map((file) => ({ key: file.path, radius: file.radius })),
-      { innerRadius: dir.radius },
-    )
-    let contentRadius = dir.radius
-    for (let index = 0; index < files.length; index += 1) {
-      const placement = placements[index]
-      if (!placement) continue
-      const file = files[index]
-      const target = { x: base.x + placement.x, y: base.y + placement.y, z: 0 }
-      // Files take their slot exactly: a circle that shrank must move inwards
-      // too, or it would sit outside the folder's ring extent.
-      const dx = target.x - file.targetPosition.x
-      const dy = target.y - file.targetPosition.y
-      if (dx * dx + dy * dy > 1e-8) {
-        file.targetPosition = target
-        this.movingNodes.add(file.id)
-        changed = true
-      }
-      const distance = Math.hypot(file.targetPosition.x - base.x, file.targetPosition.y - base.y)
-      contentRadius = Math.max(contentRadius, distance + file.radius)
-    }
-    dir.contentRadius = contentRadius
-
-    for (const child of subdirs) {
-      if (child.positionInitialized) continue
-      const grandparent = dir.parent >= 0 ? this.nodeList[dir.parent] : undefined
-      let directionX = 0
-      let directionY = 0
-      if (grandparent) {
-        const ex = dir.targetPosition.x - grandparent.targetPosition.x
-        const ey = dir.targetPosition.y - grandparent.targetPosition.y
-        const length = Math.hypot(ex, ey)
-        if (length > 1e-4) {
-          directionX = (ex / length) * 2
-          directionY = (ey / length) * 2
-        }
-      }
-      const jitter = hashOffset(child.path)
-      let offsetX = directionX + jitter.x
-      let offsetY = directionY + jitter.y
-      let length = Math.hypot(offsetX, offsetY)
-      if (length < 1e-4) {
-        offsetX = 0
-        offsetY = -1
-        length = 1
-      }
-      // A project volume starts just outside the root's own disc. The root's
-      // cluster radius covers every project, so using it here would fling a new
-      // project far beyond the scene before the forces have settled it.
-      const distance = child.projectKey
-        ? dir.ownDiscRadius + child.clusterRadius
-        : dir.clusterRadius + child.clusterRadius
-      const target = {
-        x: dir.targetPosition.x + (offsetX / length) * distance,
-        y: dir.targetPosition.y + (offsetY / length) * distance,
-        z: 0,
-      }
-      // The folder may already hold files and subfolders (laid out against its
-      // temporary position): they travel with it.
-      const moveX = target.x - child.targetPosition.x
-      const moveY = target.y - child.targetPosition.y
-      child.targetPosition = target
-      child.position = { ...target }
-      child.positionInitialized = true
-      this.movingNodes.delete(child.id)
-      if (moveX !== 0 || moveY !== 0) this.offsetSubtree(child, moveX, moveY)
-      changed = true
-    }
-    return changed
-  }
-
-  /**
-   * Run Gource's directory force relaxation (`RDirNode::applyForces`).
-   *
-   * Only directories are relaxed — files sit on the rings computed above — so
-   * this stays cheap enough to run while the history plays. The work per call is
-   * capped by `GOURCE.relaxBudget`: a very large tree relaxes with fewer steps
-   * per commit rather than stalling the playback.
-   */
-  relaxLayout(steps?: number, budget = GOURCE.relaxBudget, forces = true, sweeps = GOURCE.relaxSweeps): void {
-    if (!this.dynamicLayout) return
-    // Measure the current volumes, then place each project in its stable slot
-    // before the internal tree relaxes. Project roots themselves stay fixed.
-    this.updateProjectVolumeRadii()
-    this.updateProjectAnchors()
-    // One entry per directory, reused between reflows: the buffer is rebuilt only
-    // when directories are added.
+    this.ensurePhysicsSize()
     const nodes = this.forceBuffer
     if (this.forceBufferDirCount !== this.dirCount) {
       nodes.length = 0
+      this.forceByNodeId = new Array(this.nodeList.length).fill(undefined)
       for (const node of this.nodeList) {
         if (node.kind === 'file') continue
-        nodes.push({
+        const entry: GourceDirNode = {
           id: node.id,
           parent: node.parent,
           children: node.children,
-          ownRadius: node.ownDiscRadius,
+          x: node.position.x,
+          y: node.position.y,
           dirRadius: node.clusterRadius,
-          collisionRadius: this.collisionRadiusFor(node),
-          ownCollisionRadius: Math.max(node.ownDiscRadius, node.contentRadius),
-          x: node.targetPosition.x,
-          y: node.targetPosition.y,
-          visible: node.visible,
+          ownRadius: node.ownDiscRadius,
+          visible: this.isDirActive(node.id),
           fixed: Boolean(node.projectKey),
-        })
+          accelX: 0,
+          accelY: 0,
+          prevAccelX: 0,
+          prevAccelY: 0,
+        }
+        nodes.push(entry)
+        this.forceByNodeId[node.id] = entry
       }
       this.forceBufferDirCount = this.dirCount
     } else {
@@ -658,146 +689,118 @@ export class Simulation {
         if (!node) continue
         entry.parent = node.parent
         entry.children = node.children
-        entry.ownRadius = node.ownDiscRadius
+        entry.x = node.position.x
+        entry.y = node.position.y
         entry.dirRadius = node.clusterRadius
-        // Gource sizes collisions by the subtree area; for a tiny folder the
-        // actual extent of its own files is bigger, and that is what must not
-        // overlap another folder's content. A project volume uses its tight
-        // enclosing radius instead.
-        entry.collisionRadius = this.collisionRadiusFor(node)
-        entry.ownCollisionRadius = Math.max(node.ownDiscRadius, node.contentRadius)
-        entry.x = node.targetPosition.x
-        entry.y = node.targetPosition.y
-        entry.visible = node.visible
+        entry.ownRadius = node.ownDiscRadius
+        entry.visible = this.isDirActive(node.id)
         entry.fixed = Boolean(node.projectKey)
       }
     }
-    if (nodes.length < 2) return
-    const requested = steps ?? GOURCE.relaxSteps
-    const stepCount = forces ? Math.max(1, Math.min(requested, Math.floor(budget / nodes.length))) : 0
-    relaxDirectories(nodes, { steps: stepCount, gap: GOURCE.collisionGap, sweeps })
-    this.applyRelaxedEntries(nodes)
 
-    // Internal growth can enlarge a volume; widen the ring evenly so the slots
-    // remain separated without any project pushing its neighbours.
-    this.updateProjectVolumeRadii()
-    this.updateProjectAnchors()
+    gourceApplyForces(nodes)
+    this.gourceLogic(0, gdt, updateFiles)
   }
 
-  /** Copy relaxed force entries back onto their nodes. */
-  private applyRelaxedEntries(nodes: ForceNode[]): void {
-    for (const entry of nodes) {
-      const node = this.nodeList[entry.id]
-      if (!node) continue
-      const dx = entry.x - node.targetPosition.x
-      const dy = entry.y - node.targetPosition.y
-      if (dx * dx + dy * dy < 1e-6) continue
-      node.targetPosition = { x: entry.x, y: entry.y, z: 0 }
-      this.movingNodes.add(node.id)
-      if (node.projectKey) {
-        // A project is one rigid volume: moving its root carries the whole
-        // subtree, including the force entries processed later in this loop.
-        this.offsetSubtree(node, dx, dy)
-        const prefix = `${node.path}/`
-        for (const other of nodes) {
-          if (other.id === node.id) continue
-          const candidate = this.nodeList[other.id]
-          if (!candidate || !candidate.path.startsWith(prefix)) continue
-          other.x += dx
-          other.y += dy
+  /** Recursive part of `RDirNode::logic` + `RFile::logic`. */
+  private gourceLogic(dirId: number, dt: number, updateFiles = true): void {
+    const dir = this.nodeList[dirId]
+    if (!dir || dir.kind === 'file') return
+    if (dirId !== 0 && (!dir.visible || !this.isDirActive(dirId))) return
+
+    let dirMoved = false
+    if (dir.parent >= 0 && !dir.projectKey) {
+      const entry = this.forceByNodeId[dirId]
+      if (entry) {
+        if (!dir.positionInitialized) {
+          const parent = this.nodeList[dir.parent]
+          const grandparent = parent && parent.parent >= 0 ? this.nodeList[parent.parent] : undefined
+          const initial = gourceInitialPosition(
+            `${dir.path}/`,
+            parent ? parent.position : ORIGIN,
+            grandparent ? grandparent.position : null,
+          )
+          entry.x = initial.x
+          entry.y = initial.y
+          dir.position = { x: initial.x, y: initial.y, z: 0 }
+          dir.targetPosition = { x: initial.x, y: initial.y, z: 0 }
+          dir.positionInitialized = true
+          dirMoved = true
+          this.markMoved(dir.id)
         }
-      } else {
-        // Ordinary folders carry their own files, while subfolders keep
-        // relaxing independently.
-        this.shiftOwnFiles(node, dx, dy)
+
+        gourceMoveDir(entry, dt, GOURCE.elasticity)
+        if (entry.x !== dir.position.x || entry.y !== dir.position.y) {
+          dir.position = { x: entry.x, y: entry.y, z: 0 }
+          dir.targetPosition = { x: entry.x, y: entry.y, z: 0 }
+          dirMoved = true
+          this.markMoved(dir.id)
+        }
       }
     }
-  }
 
-  /** Extent of the tree, used by the camera and the minimap. */
-  treeExtent(): number {
-    let extent = 0
-    for (const node of this.nodeList) {
-      if (!node.visible) continue
-      const radius = Math.max(node.clusterRadius, node.volumeRadius ?? 0)
-      extent = Math.max(extent, Math.hypot(node.targetPosition.x, node.targetPosition.y) + radius)
-    }
-    return extent
-  }
-
-  /**
-   * Reflow the directories a commit changed, then settle the layout once.
-   *
-   * A folder that grew changes its own radius (which re-places its files) and the
-   * radii of its ancestors (which the relaxation uses to space folders apart).
-   * The walk stops as soon as an ancestor has nothing left to do.
-   */
-  reflowDirs(dirIds: Iterable<number>): void {
-    if (!this.dynamicLayout) return
-    let touched = false
-    for (const dirId of dirIds) {
-      this.updateDirRadii(dirId)
-      let current = dirId
-      let guard = 0
-      let first = true
-      while (current >= 0 && guard < 128) {
-        const node = this.nodeList[current]
-        if (!node) break
-        const changed = this.reflowDirectory(current)
-        const pending = this.hasUninitialisedSubdir(node)
-        touched = true
-        if (!changed && !pending && !first) break
-        first = false
-        current = node.parent
-        guard += 1
+    // Files move their local position towards dest*distance, then follow the
+    // directory because their world position is local + dir position. Skip the
+    // loop entirely when neither the directory nor any of its files moved.
+    const movingFiles = this.movingFilesByDir[dirId]
+    if (updateFiles && (dirMoved || (movingFiles && movingFiles.size > 0))) {
+      for (const childId of dir.children) {
+        const child = this.nodeList[childId]
+        if (!child || child.kind !== 'file' || !child.visible) continue
+        const dest = this.fileDest[child.id] ?? { x: 0, y: 0 }
+        let local = this.fileLocal[child.id] ?? { x: 0, y: 0 }
+        if (movingFiles && movingFiles.has(child.id)) {
+          const next = gourceStepFile(local, dest, dt)
+          if (Math.abs(next.x - dest.x) <= 1e-7 && Math.abs(next.y - dest.y) <= 1e-7) {
+            local = dest
+            movingFiles.delete(child.id)
+          } else {
+            local = next
+          }
+          this.fileLocal[child.id] = local
+        }
+        const nextX = dir.position.x + local.x
+        const nextY = dir.position.y + local.y
+        if (nextX !== child.position.x || nextY !== child.position.y) {
+          child.position = { x: nextX, y: nextY, z: 0 }
+          this.markMoved(child.id)
+        }
+        const targetX = dir.position.x + dest.x
+        const targetY = dir.position.y + dest.y
+        if (targetX !== child.targetPosition.x || targetY !== child.targetPosition.y) {
+          child.targetPosition = { x: targetX, y: targetY, z: 0 }
+        }
       }
     }
-    if (!touched) return
-    // The forces run every few commits (they are the expensive part), but the
-    // projection runs every time, so nothing overlaps in the meantime.
-    this.relaxLayout(undefined, undefined, this.currentIndex % GOURCE.relaxEvery === 0)
+
+    for (const childId of dir.children) {
+      const child = this.nodeList[childId]
+      if (child && child.kind === 'dir') this.gourceLogic(childId, dt, updateFiles)
+    }
   }
 
-  /** Reflow one directory (and whatever its growth affects above it). */
-  reflowChain(dirId: number): void {
-    this.reflowDirs([dirId])
-  }
-
-  /** Put every node back on its path-derived position (static layout). */
-  resetToStaticLayout(): void {
+  /** Sync targetPosition from the authoritative Gource positions. */
+  private syncLayoutTargets(): void {
     for (const node of this.nodeList) {
-      if (node.kind === 'dir' && node.parent >= 0) {
+      if (node.kind === 'file') {
         const parent = this.nodeList[node.parent]
-        const target = addVec(parent.targetPosition, directoryOffset(node.path, depthOfPath(node.path)))
-        const dx = node.targetPosition.x - target.x
-        const dy = node.targetPosition.y - target.y
-        if (dx * dx + dy * dy < 0.0004) continue
-        node.targetPosition = target
-        this.movingNodes.add(node.id)
+        const dest = this.fileDest[node.id] ?? { x: 0, y: 0 }
+        const base = parent ? parent.position : ORIGIN
+        node.targetPosition = { x: base.x + dest.x, y: base.y + dest.y, z: 0 }
+      } else {
+        node.targetPosition = { x: node.position.x, y: node.position.y, z: 0 }
       }
-    }
-    for (const node of this.nodeList) {
-      if (node.kind !== 'file') continue
-      const parent = this.nodeList[node.parent]
-      if (!parent) continue
-      const target = addVec(parent.targetPosition, fileOffset(node.path))
-      const dx = node.targetPosition.x - target.x
-      const dy = node.targetPosition.y - target.y
-      if (dx * dx + dy * dy < 0.0004) continue
-      node.targetPosition = target
-      this.movingNodes.add(node.id)
     }
   }
 
   /**
-   * Reflow every directory (after a seek, a size change or a filter).
-   *
-   * Radii are computed bottom-up — reverse creation order visits children before
-   * parents — then every directory places its files, then the relaxation runs
-   * long enough to settle.
+   * Reflow every directory and settle the Gource physics (after a seek, size
+   * change or filter). Radii are computed bottom-up, file destinations are
+   * recomputed, then the same frame steps playback uses are run.
    */
   reflowAll(): void {
     if (!this.dynamicLayout) return
+    this.ensurePhysicsSize()
     for (let index = this.nodeList.length - 1; index >= 0; index -= 1) {
       const node = this.nodeList[index]
       if (node.kind === 'file') continue
@@ -807,10 +810,53 @@ export class Simulation {
       if (node.kind === 'file') continue
       this.reflowDirectory(node.id)
     }
-    this.relaxLayout(GOURCE.reflowAllSteps, GOURCE.relaxBudget * 6, true, GOURCE.reflowAllSweeps)
+    if (this.projectRoots.size > 0) {
+      this.updateProjectVolumeRadii()
+      this.updateProjectAnchors()
+    }
+    // Directory physics only during the bulk settle; file local easing is
+    // independent of directory motion (RFile::logic), so it is evaluated with
+    // the exact closed form of settleSteps constant-destination steps.
+    for (let step = 0; step < GOURCE.settleSteps; step += 1) {
+      this.stepGource(GOURCE.maxStep, false)
+    }
+    const fileFactor = Math.pow(
+      1 - Math.min(1, GOURCE.fileSpeed * GOURCE.maxStep),
+      GOURCE.settleSteps,
+    )
+    for (const node of this.nodeList) {
+      if (node.kind !== 'file' || !node.visible) continue
+      const parent = this.nodeList[node.parent]
+      const dest = this.fileDest[node.id] ?? { x: 0, y: 0 }
+      const local = this.fileLocal[node.id] ?? { x: 0, y: 0 }
+      let x = dest.x + (local.x - dest.x) * fileFactor
+      let y = dest.y + (local.y - dest.y) * fileFactor
+      if (Math.abs(x - dest.x) <= 1e-7 && Math.abs(y - dest.y) <= 1e-7) {
+        x = dest.x
+        y = dest.y
+      }
+      this.fileLocal[node.id] = { x, y }
+      const base = parent ? parent.position : ORIGIN
+      node.position = { x: base.x + x, y: base.y + y, z: 0 }
+      node.targetPosition = { x: base.x + dest.x, y: base.y + dest.y, z: 0 }
+      const movingFiles = parent ? this.movingFilesByDir[parent.id] : undefined
+      if (movingFiles) {
+        if (Math.abs(x - dest.x) > 1e-9 || Math.abs(y - dest.y) > 1e-9) movingFiles.add(node.id)
+        else movingFiles.delete(node.id)
+      }
+    }
+    if (this.projectRoots.size > 0) {
+      this.updateProjectVolumeRadii()
+      this.updateProjectAnchors()
+      this.updateProjectVolumeRadii()
+    }
+    this.syncLayoutTargets()
+    // Settling is a bulk operation (seek / filter / toggle): callers resync
+    // through needsFullSync rather than individual dirty ids.
+    this.movedNodes = []
   }
 
-  /** Snap a freshly created node onto its layout position (no slide-in). */
+  /** Snap a freshly created node onto its layout position (static mode). */
   private snapToTarget(node: SimNode): void {
     node.position = { ...node.targetPosition }
     this.movingNodes.delete(node.id)
@@ -822,6 +868,17 @@ export class Simulation {
     const moved = this.movedNodes
     this.movedNodes = []
     return moved
+  }
+
+  /** Extent of the tree, used by the camera and the minimap. */
+  treeExtent(): number {
+    let extent = 0
+    for (const node of this.nodeList) {
+      if (!node.visible) continue
+      const radius = Math.max(node.clusterRadius, node.volumeRadius ?? 0)
+      extent = Math.max(extent, Math.hypot(node.position.x, node.position.y) + radius)
+    }
+    return extent
   }
 
   /* ------------------------------------------------------------------ *
@@ -852,7 +909,6 @@ export class Simulation {
       node.radius = this.fileRadiusFor(node.sizeBytes, node.activity, node.sizeKnown)
     }
     this.needsFullSync = true
-    this.reflowAll()
   }
 
   get currentSizeMode(): SizeMode {
@@ -909,8 +965,8 @@ export class Simulation {
     }
     if (scaleChanged || touched > 0) {
       this.needsFullSync = true
-      // Sizes change radii, so the rings have to be recomputed.
-      this.reflowAll()
+      // Gource's layout uses a fixed file diameter; visual sphere sizes can
+      // change without moving any ring slot.
     }
   }
 
@@ -1037,15 +1093,18 @@ export class Simulation {
     this.events = []
     this.needsFullSync = true
     this.movingNodes.clear()
-    // A forward seek replayed the commits, so the layout is exactly the one
-    // playback produces. A jump that hides or reveals nodes has to rebuild the
-    // rings instead, because the visible files changed.
-    if (!applied) this.reflowAll()
-    // Seeked state is instant: place everything without animation.
-    for (const node of this.nodeList) {
-      node.position = { ...node.targetPosition }
-      this.movedNodes.push(node.id)
+    this.movedNodes = []
+    if (this.dynamicLayout) {
+      // Recompute the visible tree and settle the Gource physics; a fresh
+      // forward replay starts from the same initial positions as playback.
+      this.reflowAll()
+    } else {
+      // Static mode: place everything on its path-derived position instantly.
+      for (const node of this.nodeList) {
+        node.position = { ...node.targetPosition }
+      }
     }
+    for (const node of this.nodeList) this.movedNodes.push(node.id)
   }
 
   private applyCommit(index: number): void {
@@ -1158,12 +1217,8 @@ export class Simulation {
       this.maxActivity = Math.max(this.maxActivity, node.activity)
       this.totalAdditions += change.additions
       this.totalDeletions += change.deletions
-      const previousRadius = node.radius
       node.radius = this.fileRadiusFor(node.sizeBytes, node.activity, node.sizeKnown)
       node.clusterRadius = node.radius
-      // A growing circle needs more room: let the layout adapt (once per
-      // directory per commit, not once per changed file).
-      if (Math.abs(node.radius - previousRadius) > 0.01) this.pendingReflow.add(node.parent)
     }
     this.pushEvent({ type: 'node-changed', node, kind })
     this.pushEvent({ type: 'activity', node, kind, strength: change.additions + change.deletions + 1 })
@@ -1183,6 +1238,7 @@ export class Simulation {
     if (node.path === newPath) return node
     const { parent: parentPath, name } = splitPath(newPath)
     const parent = this.ensureDirectory(parentPath, index, fresh)
+    const oldParentId = node.parent
     if (node.parent !== parent.id) {
       const previousParent = this.nodeList[node.parent]
       previousParent.children = previousParent.children.filter((id) => id !== node.id)
@@ -1191,12 +1247,20 @@ export class Simulation {
     }
     this.nodeByPath.delete(oldPath)
     this.nodeByPath.set(newPath, node)
-    const previousParent = node.parent
     node.movedFrom = { ...node.position }
     node.path = newPath
     node.name = name
-    node.position = addVec(parent.position, fileOffset(newPath))
-    node.targetPosition = { ...node.position }
+    if (this.dynamicLayout) {
+      this.ensurePhysicsSize()
+      // A renamed file is a fresh local file in its new directory.
+      this.fileLocal[node.id] = { x: 0, y: 0 }
+      this.fileDest[node.id] = { x: 0, y: 0 }
+      node.position = { ...parent.position }
+      node.targetPosition = { ...parent.position }
+    } else {
+      node.position = addVec(parent.position, fileOffset(newPath))
+      node.targetPosition = { ...node.position }
+    }
     // Sizes belong to paths: a renamed file takes its new path's size.
     const renamedSize = this.fileSizes.get(newPath)
     if (renamedSize !== undefined) {
@@ -1217,13 +1281,14 @@ export class Simulation {
     this.pushEvent({ type: 'activity', node, kind: 'rename', strength: change.additions + change.deletions + 1 })
     if (author) author.lastKind = 'rename'
     // Reflow both the old and the new directory (and their ancestors).
-    if (previousParent !== node.parent) this.pendingReflow.add(previousParent)
+    if (oldParentId !== node.parent) this.pendingReflow.add(oldParentId)
     this.pendingReflow.add(node.parent)
     return node
   }
 
   /** Get or create a file node, creating missing parent directories. */
   private ensureFile(path: string, index: number, fresh: boolean): SimNode {
+    this.ensurePhysicsSize()
     const existing = this.nodeByPath.get(path)
     if (existing) {
       if (!existing.visible) {
@@ -1235,13 +1300,36 @@ export class Simulation {
         // with the file that is being touched.
         const { parent: parentPath } = splitPath(path)
         this.ensureDirectory(parentPath, index, fresh)
+        // A file that reappears is a new file in Gource's file list (the
+        // removed RFile was deleted), so it takes the last ring slot.
+        const currentParent = this.nodeList[existing.parent]
+        if (currentParent) {
+          const at = currentParent.children.indexOf(existing.id)
+          if (at >= 0) {
+            currentParent.children.splice(at, 1)
+            currentParent.children.push(existing.id)
+          }
+        }
+        if (this.dynamicLayout) {
+          const parent = this.nodeList[existing.parent]
+          this.fileLocal[existing.id] = { x: 0, y: 0 }
+          this.fileDest[existing.id] = { x: 0, y: 0 }
+          if (parent) {
+            existing.position = { ...parent.position }
+            existing.targetPosition = { ...parent.position }
+          }
+        } else {
+          this.movingNodes.add(existing.id)
+        }
         this.pendingReflow.add(existing.parent)
-        this.movingNodes.add(existing.id)
       }
       return existing
     }
     const { parent: parentPath, name } = splitPath(path)
     const parent = this.ensureDirectory(parentPath, index, fresh)
+    const position = this.dynamicLayout
+      ? { ...parent.position }
+      : addVec(parent.position, fileOffset(path))
     const node: SimNode = {
       id: this.nodeList.length,
       path,
@@ -1249,8 +1337,8 @@ export class Simulation {
       kind: 'file',
       parent: parent.id,
       children: [],
-      position: addVec(parent.position, fileOffset(path)),
-      targetPosition: addVec(parent.position, fileOffset(path)),
+      position,
+      targetPosition: { ...position },
       radius: LAYOUT.fileRadius,
       clusterRadius: LAYOUT.fileRadius,
       ownDiscRadius: LAYOUT.fileRadius,
@@ -1277,15 +1365,18 @@ export class Simulation {
     node.radius = this.fileRadiusFor(node.sizeBytes, node.activity, node.sizeKnown)
     node.clusterRadius = node.radius
     this.nodeList.push(node)
+    this.ensurePhysicsSize()
+    this.fileLocal[node.id] = { x: 0, y: 0 }
+    this.fileDest[node.id] = { x: 0, y: 0 }
     this.nodeByPath.set(path, node)
     parent.children.push(node.id)
     if (fresh) this.recordToggle(node.id, index)
     this.visibleFiles += 1
     this.pushEvent({ type: 'node-added', node })
-    // The new file takes its slot (applied once per commit with the other
-    // reflows) and does not slide in from elsewhere.
+    // The directory's ring slots are recomputed once per commit; the file
+    // itself starts at its directory and eases to its slot at Gource's speed.
     this.pendingReflow.add(parent.id)
-    this.snapToTarget(node)
+    if (!this.dynamicLayout) this.snapToTarget(node)
     return node
   }
 
@@ -1302,13 +1393,14 @@ export class Simulation {
       }
       return this.root
     }
+    this.ensurePhysicsSize()
     const existing = this.nodeByPath.get(path)
     if (existing) {
       if (!existing.visible) {
         existing.visible = true
         if (fresh) this.recordToggle(existing.id, index)
         this.pendingReflow.add(existing.id)
-        this.movingNodes.add(existing.id)
+        if (!this.dynamicLayout) this.movingNodes.add(existing.id)
         // The whole chain above may still be hidden, so walk it up. A project
         // volume hangs directly off the root instead of an owner directory.
         const { parent: parentPath } = splitPath(path)
@@ -1320,6 +1412,21 @@ export class Simulation {
     const isProjectRoot = this.projectRoots.has(path)
     const parent = this.ensureDirectory(isProjectRoot ? '' : parentPath, index, fresh)
     const depth = depthOfPath(path)
+    let position: Vec3
+    if (this.dynamicLayout) {
+      // RDirNode::setInitialPosition uses the parent's direction from the
+      // grandparent plus vec2Hash(path). Initialize on creation so the first
+      // rendered frame already has every directory at its Gource start point.
+      const grandparent = parent.parent >= 0 ? this.nodeList[parent.parent] : undefined
+      const initial = gourceInitialPosition(
+        `${path}/`,
+        parent.position,
+        grandparent ? grandparent.position : null,
+      )
+      position = { x: initial.x, y: initial.y, z: 0 }
+    } else {
+      position = addVec(parent.position, directoryOffset(path, depth))
+    }
     const node: SimNode = {
       id: this.nodeList.length,
       path,
@@ -1327,14 +1434,14 @@ export class Simulation {
       kind: 'dir',
       parent: parent.id,
       children: [],
-      position: addVec(parent.position, directoryOffset(path, depth)),
-      targetPosition: addVec(parent.position, directoryOffset(path, depth)),
+      position,
+      targetPosition: { ...position },
       radius: LAYOUT.dirRadius * (1 + Math.min(0.6, hashUnit(path, 7) * 0.6)),
-      clusterRadius: dirRadiusFor(0),
-      ownDiscRadius: GOURCE.minOwnRadius,
-      contentRadius: LAYOUT.dirRadius,
+      clusterRadius: gourceDirRadius(0),
+      ownDiscRadius: gourceParentRadius(0),
+      contentRadius: 0,
       subtreeArea: 0,
-      positionInitialized: false,
+      positionInitialized: true,
       sizeBytes: 0,
       sizeKnown: false,
       activity: 0,
@@ -1348,6 +1455,7 @@ export class Simulation {
       ...(isProjectRoot ? { projectKey: path } : {}),
     }
     this.nodeList.push(node)
+    this.ensurePhysicsSize()
     this.nodeByPath.set(path, node)
     parent.children.push(node.id)
     this.dirCount += 1
@@ -1444,7 +1552,10 @@ export class Simulation {
     const step = Math.min(Math.max(dt, 0), 0.1)
     const stiffness = this.options.motionStiffness
     const damping = 2 * Math.sqrt(stiffness)
-    if (this.movingNodes.size > 0) {
+    if (this.dynamicLayout) {
+      // Gource physics: one capped frame step per update.
+      this.stepGource(dt)
+    } else if (this.movingNodes.size > 0) {
       const rate = 1 - Math.exp(-step * LAYOUT.reflowRate)
       for (const id of this.movingNodes) {
         const node = this.nodeList[id]
@@ -1459,7 +1570,7 @@ export class Simulation {
         this.movedNodes.push(id)
         const remainingX = target.x - nx
         const remainingY = target.y - ny
-        if (remainingX * remainingX + remainingY * remainingY < 0.0004) {
+        if (remainingX * remainingX + remainingY * remainingY < 0.0025) {
           node.position = { ...target }
           this.movingNodes.delete(id)
         }

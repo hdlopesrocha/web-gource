@@ -1,4 +1,5 @@
 import * as THREE from 'three'
+import { hasAndroidBridge, subscribeAndroidOrientation } from '../platform/android'
 
 /**
  * Head tracking from the device's gyroscope (`deviceorientation`).
@@ -116,6 +117,7 @@ export class DeviceOrientationController {
   private target: OrientationTarget | null = null
   private listener = (event: OrientationLike) => this.push(event)
   private usingScreenAngle = true
+  private unsubscribeNative: (() => void) | null = null
 
   /** True once a reading has arrived (the device has a gyroscope). */
   get available(): boolean {
@@ -164,17 +166,66 @@ export class DeviceOrientationController {
     this.hasReading = true
   }
 
+  /**
+   * Feed a fused Android rotation-vector quaternion (device → ENU Z-up, the
+   * same axes the W3C orientation convention uses) from the bundled Android
+   * shell. The display rotation is applied about the camera's view axis just
+   * like the W3C screen-angle correction.
+   */
+  pushNativeQuaternion(
+    x: number,
+    y: number,
+    z: number,
+    w: number,
+    screenAngleDegrees?: number,
+  ): void {
+    const nx = Number(x)
+    const ny = Number(y)
+    const nz = Number(z)
+    const nw = Number(w)
+    if (![nx, ny, nz, nw].every(Number.isFinite)) return
+    const device = new THREE.Quaternion(nx, ny, nz, nw)
+    if (device.lengthSq() < 1e-12) return
+    device.normalize()
+    const angle =
+      typeof screenAngleDegrees === 'number' && Number.isFinite(screenAngleDegrees)
+        ? screenAngleDegrees * DEGREES
+        : this.usingScreenAngle
+          ? this.screenAngle
+          : screenAngleRadians()
+    this.device.copy(device)
+    if (angle !== 0) {
+      scratchQuaternion.setFromAxisAngle(SCREEN_AXIS, -angle)
+      this.device.multiply(scratchQuaternion)
+    }
+    this.camera.copy(this.device).multiply(HALF_TURN_Y)
+    this.upVector.set(0, 1, 0).applyQuaternion(this.camera)
+    this.hasReading = true
+  }
+
   attach(target?: OrientationTarget | null): void {
     const host = target ?? defaultOrientationTarget()
     if (!host || typeof host.addEventListener !== 'function') return
-    if (this.target === host) return
-    this.detach()
-    this.target = host
-    this.screenAngle = screenAngleRadians()
-    host.addEventListener('deviceorientation', this.listener)
+    if (this.target !== host) {
+      this.detach()
+      this.target = host
+      this.screenAngle = screenAngleRadians()
+      host.addEventListener('deviceorientation', this.listener)
+    }
+    // The Android shell streams its fused rotation vector through the native
+    // bridge; browsers keep using DeviceOrientationEvent as before.
+    if (!this.unsubscribeNative && hasAndroidBridge()) {
+      this.unsubscribeNative = subscribeAndroidOrientation((x, y, z, w, angle) =>
+        this.pushNativeQuaternion(x, y, z, w, angle),
+      )
+    }
   }
 
   detach(): void {
+    if (this.unsubscribeNative) {
+      this.unsubscribeNative()
+      this.unsubscribeNative = null
+    }
     if (!this.target) return
     this.target.removeEventListener('deviceorientation', this.listener)
     this.target = null
@@ -197,6 +248,7 @@ export async function requestOrientationPermission(
     ? undefined
     : (DeviceOrientationEvent as unknown as PermissionRequestingEvent),
 ): Promise<boolean> {
+  if (hasAndroidBridge()) return true
   const request = events?.requestPermission
   if (typeof request !== 'function') return true
   try {

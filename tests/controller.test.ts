@@ -490,6 +490,116 @@ describe('VisualizerController', () => {
     expect(controller.resolve('not a url')).toBeNull()
   })
 
+  it('clamps and persists WebXR movement and play-area settings', () => {
+    const saved = {
+      xrMovementScale: store.settings.xrMovementScale,
+      xrMovementSensitivity: store.settings.xrMovementSensitivity,
+      xrShowBoundary: store.settings.xrShowBoundary,
+      xrBoundaryRadius: store.settings.xrBoundaryRadius,
+      xrBoundaryMargin: store.settings.xrBoundaryMargin,
+    }
+    try {
+      controller.updateSettings({
+        xrMovementScale: 100,
+        xrMovementSensitivity: 99,
+        xrShowBoundary: false,
+        xrBoundaryRadius: 0,
+        xrBoundaryMargin: 99,
+      })
+      expect(store.settings.xrMovementScale).toBe(8)
+      expect(store.settings.xrMovementSensitivity).toBe(3)
+      expect(store.settings.xrShowBoundary).toBe(false)
+      expect(store.settings.xrBoundaryRadius).toBe(0.5)
+      expect(store.settings.xrBoundaryMargin).toBe(2)
+      const savedSettings = JSON.parse(localStorage.getItem('web-gource:settings:v1') ?? '{}') as {
+        xrMovementScale?: number
+        xrShowBoundary?: boolean
+      }
+      expect(savedSettings.xrMovementScale).toBe(8)
+      expect(savedSettings.xrShowBoundary).toBe(false)
+
+      controller.updateSettings({
+        xrMovementScale: Number.NaN,
+        xrMovementSensitivity: -5,
+        xrBoundaryRadius: Number.NaN,
+        xrBoundaryMargin: -1,
+      })
+      expect(store.settings.xrMovementScale).toBe(1)
+      expect(store.settings.xrMovementSensitivity).toBe(0.25)
+      expect(store.settings.xrBoundaryRadius).toBe(2)
+      expect(store.settings.xrBoundaryMargin).toBe(0)
+
+      // XR-screen commands cycle presets and toggle the boundary setting.
+      const internals = controller as unknown as {
+        handleXrScreenCommand: (command: {
+          kind: string
+          key?: string
+          delta?: number
+          mode?: 'vr' | 'ar'
+        }) => void
+      }
+      controller.updateSettings({ xrMovementScale: 1, xrMovementSensitivity: 1, xrShowBoundary: true })
+      internals.handleXrScreenCommand({ kind: 'cycleSetting', key: 'xrMovementScale' })
+      expect(store.settings.xrMovementScale).toBe(1.5)
+      internals.handleXrScreenCommand({ kind: 'cycleSetting', key: 'xrMovementSensitivity' })
+      expect(store.settings.xrMovementSensitivity).toBe(1.25)
+      internals.handleXrScreenCommand({ kind: 'toggleXrBoundary' })
+      expect(store.settings.xrShowBoundary).toBe(false)
+      internals.handleXrScreenCommand({ kind: 'cycleSetting', key: 'xrBoundaryRadius' })
+      expect(store.settings.xrBoundaryRadius).toBe(3)
+      // Session-only actions are harmless outside an engine/session.
+      internals.handleXrScreenCommand({ kind: 'recalibrateXr' })
+      internals.handleXrScreenCommand({ kind: 'recenterXrView' })
+    } finally {
+      Object.assign(store.settings, saved)
+    }
+  })
+
+  it('matches the animation duration to an uploaded MP3 and restores pacing when cleared', async () => {
+    const { url } = mockApi(generateCommits(10))
+    await controller.load(url)
+    const pacingDuration = controller.duration()
+    expect(pacingDuration).toBeGreaterThan(0)
+
+    const trackDuration = 3.25
+    const sampleRate = 8000
+    const length = Math.round(trackDuration * sampleRate)
+    const samples = new Float32Array(length)
+    class FakeOfflineAudioContext {
+      decodeAudioData = async () => ({
+        numberOfChannels: 1,
+        length,
+        sampleRate,
+        duration: length / sampleRate,
+        getChannelData: () => samples,
+      })
+    }
+    const originalCreate = URL.createObjectURL
+    const originalRevoke = URL.revokeObjectURL
+    URL.createObjectURL = vi.fn(() => 'blob:test-song')
+    URL.revokeObjectURL = vi.fn()
+    vi.stubGlobal('OfflineAudioContext', FakeOfflineAudioContext)
+    try {
+      const file = new File([new Uint8Array([1, 2, 3, 4])], 'song.mp3', { type: 'audio/mpeg' })
+      await controller.loadMusic(file)
+      expect(store.music.error).toBeNull()
+      expect(store.music.fileName).toBe('song.mp3')
+      expect(store.music.duration).toBeCloseTo(trackDuration, 6)
+      expect(controller.duration()).toBeCloseTo(trackDuration, 6)
+      expect(controller.duration()).not.toBeCloseTo(pacingDuration, 2)
+
+      controller.clearMusic()
+      expect(store.music.fileName).toBeNull()
+      expect(store.music.duration).toBe(0)
+      expect(controller.duration()).toBeCloseTo(pacingDuration, 6)
+    } finally {
+      controller.clearMusic()
+      vi.unstubAllGlobals()
+      URL.createObjectURL = originalCreate
+      URL.revokeObjectURL = originalRevoke
+    }
+  })
+
   it('provides music bands to the renderer, freezing them while playback is paused', () => {
     const rate = 44_100
     const samples = new Float32Array(rate / 2)

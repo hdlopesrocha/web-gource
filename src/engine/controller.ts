@@ -15,7 +15,14 @@ import {
   type Timeline,
 } from '../timeline/types'
 import type { Simulation } from '../sim/simulation'
-import { clampXrViewHeight, clampXrViewZoom, type XrCameraView } from '../render/xr'
+import { clampXrViewHeight, clampXrViewZoom, type XrCameraView, type XrMode } from '../render/xr'
+import {
+  clampXrBoundaryMargin,
+  clampXrBoundaryRadius,
+  clampXrMovementScale,
+  clampXrMovementSensitivity,
+} from '../render/xr-locomotion'
+import { PageArCamera, describeArError, isPageArSupported } from '../render/ar'
 import { buildSchedule, type ScheduleOptions } from '../timeline/schedule'
 import { Engine, type EngineOptions, type HudState, type XrEngineCommand } from './engine'
 import {
@@ -80,6 +87,11 @@ export class VisualizerController {
   private readonly musicPlayer = new BackgroundMusic()
   private musicSource: MusicSource | null = null
   private musicUrl: string | null = null
+  /** Page AR camera stream (normal page overlay, not WebXR). */
+  private readonly pageAr = new PageArCamera()
+  private arVideo: HTMLVideoElement | null = null
+  /** Bumped so a pending camera request cannot activate after leaving AR. */
+  private arRequestId = 0
   /** Precomputed bands that drive the reactive visuals. */
   private musicAnalysis: AudioAnalysis | null = null
   /** Live microphone audio, used instead of the file while it is selected. */
@@ -90,6 +102,9 @@ export class VisualizerController {
   private audioWasPlaying = false
   /** Length of the current export in video seconds (for the fade envelope). */
   private exportVideoDuration = 0
+  /** Last finished export/recording blobs (passed to Android native downloads). */
+  private lastExportBlob: Blob | null = null
+  private lastRecordingBlob: Blob | null = null
 
   constructor() {
     this.musicPlayer.setClock(() => {
@@ -176,12 +191,20 @@ export class VisualizerController {
   }
 
   detach(): void {
+    this.stopAr()
     this.resetEngine()
     // The stage is gone: release the microphone with it instead of leaving the
     // browser's recording indicator on.
     this.stopMicrophone()
+    this.setArVideo(null)
     this.canvas = null
     this.container = null
+  }
+
+  /** Bind the stage's camera-feed video element for page AR mode. */
+  setArVideo(video: HTMLVideoElement | null): void {
+    this.arVideo = video
+    this.pageAr.attach(video)
   }
 
   /* ------------------------------------------------------------------ *
@@ -861,6 +884,87 @@ export class VisualizerController {
   }
 
   /* ------------------------------------------------------------------ *
+   * Page AR (camera pass-through)
+   * ------------------------------------------------------------------ */
+
+  /** True while page AR camera overlay is running. */
+  get arActive(): boolean {
+    return store.ui.arActive
+  }
+
+  /**
+   * Enter or leave page AR mode: the scene floats over the device camera feed.
+   *
+   * Camera permission is requested on demand (inside the click handler). Every
+   * failure path stops any granted tracks and reports a sentence in
+   * `store.ui.arError`, leaving the normal view untouched.
+   */
+  async toggleAr(): Promise<void> {
+    if (store.ui.arActive) {
+      this.stopAr()
+      return
+    }
+    if (!this.engine) {
+      store.ui.arError = 'Load a repository first: AR mode needs the running scene.'
+      return
+    }
+    store.ui.arSupported = isPageArSupported()
+    if (!store.ui.arSupported) {
+      store.ui.arError = 'AR mode needs a camera, and this browser does not expose camera capture.'
+      return
+    }
+    // A WebXR session owns the display; leave it before using the page camera.
+    if (store.ui.xrActive) {
+      this.stopAr()
+      this.stopXrSessionForAr()
+    }
+    const requestId = ++this.arRequestId
+    store.ui.arError = null
+    try {
+      await this.pageAr.start()
+      if (requestId !== this.arRequestId) {
+        // AR was switched off while the permission prompt was open.
+        this.pageAr.stop()
+        return
+      }
+      this.pageAr.attach(this.arVideo)
+      store.ui.arActive = true
+      this.engine?.setPageAr(true)
+      if (this.arVideo) {
+        this.arVideo.muted = true
+        this.arVideo.playsInline = true
+        const play = this.arVideo.play?.()
+        if (play && typeof play.catch === 'function') void play.catch(() => undefined)
+      }
+    } catch (error) {
+      if (requestId !== this.arRequestId) return
+      this.pageAr.stop()
+      store.ui.arActive = false
+      this.engine?.setPageAr(false)
+      store.ui.arError = describeArError(error)
+    }
+  }
+
+  /** Leave page AR and release the camera. */
+  stopAr(): void {
+    this.arRequestId += 1
+    const wasActive = store.ui.arActive || this.pageAr.running
+    this.pageAr.stop()
+    if (wasActive) {
+      store.ui.arActive = false
+      this.engine?.setPageAr(false)
+    }
+    if (wasActive) store.ui.arError = null
+  }
+
+  private stopXrSessionForAr(): void {
+    // Exiting WebXR is asynchronous; the engine handles ending the session.
+    if (store.ui.xrActive) {
+      void this.engine?.toggleXr(store.ui.xrMode ?? 'vr')
+    }
+  }
+
+  /* ------------------------------------------------------------------ *
    * Immersive WebXR
    * ------------------------------------------------------------------ */
 
@@ -873,11 +977,24 @@ export class VisualizerController {
    * without a running scene to show.
    */
   toggleVr(): void {
+    this.toggleXrMode('vr')
+  }
+
+  /** Enter or leave WebXR immersive-ar passthrough. */
+  toggleXrAr(): void {
+    this.toggleXrMode('ar')
+  }
+
+  private toggleXrMode(mode: XrMode): void {
     if (!this.engine) {
-      store.ui.xrError = 'Load a repository first: the VR view needs the running scene.'
+      const label = mode === 'ar' ? 'AR' : 'VR'
+      store.ui.xrError = `Load a repository first: the ${label} view needs the running scene.`
       return
     }
-    void this.engine.toggleVr()
+    // The page camera and an immersive session cannot both drive the display.
+    this.stopAr()
+    if (mode === 'ar') void this.engine.toggleXrAr()
+    else void this.engine.toggleVr()
   }
 
   /**
@@ -902,6 +1019,38 @@ export class VisualizerController {
   /** Dolly the VR camera along its view direction. */
   adjustVrZoom(delta: number): void {
     this.updateSettings({ xrViewZoom: clampXrViewZoom(store.settings.xrViewZoom + delta) })
+    if (store.ui.xrActive) this.engine?.dollyXr(delta)
+  }
+
+  /**
+   * Recalibrate the physical locomotion origin to the current headset pose
+   * without moving the virtual view.
+   */
+  recalibrateXr(): void {
+    if (!this.engine || !store.ui.xrActive) return
+    this.engine.recalibrateXr()
+  }
+
+  /** Reset/recenter the virtual player position to the current XR view preset. */
+  recenterXrView(): void {
+    if (!this.engine || !store.ui.xrActive) return
+    this.engine.recenterXrView()
+  }
+
+  /** Update movement settings while keeping an active session jump-free. */
+  adjustXrMovement(delta: { scale?: number; sensitivity?: number }): void {
+    if (delta.scale) {
+      this.updateSettings({
+        xrMovementScale: clampXrMovementScale(store.settings.xrMovementScale + delta.scale),
+      })
+    }
+    if (delta.sensitivity) {
+      this.updateSettings({
+        xrMovementSensitivity: clampXrMovementSensitivity(
+          store.settings.xrMovementSensitivity + delta.sensitivity,
+        ),
+      })
+    }
   }
 
   /** Settings, filters and music actions initiated from the VR screen. */
@@ -930,10 +1079,42 @@ export class VisualizerController {
           const modes: SizeMode[] = ['bytes', 'activity', 'uniform']
           const index = modes.indexOf(store.settings.sizeMode)
           this.updateSettings({ sizeMode: modes[(index + 1) % modes.length] ?? 'bytes' })
-        } else {
+        } else if (command.key === 'fileColorMode') {
           const modes: RendererSettings['fileColorMode'][] = ['extension', 'activity', 'flat']
           const index = modes.indexOf(store.settings.fileColorMode)
           this.updateSettings({ fileColorMode: modes[(index + 1) % modes.length] ?? 'extension' })
+        } else if (command.key === 'xrMovementSensitivity') {
+          this.updateSettings({
+            xrMovementSensitivity: nextPreset(
+              store.settings.xrMovementSensitivity,
+              [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3],
+              1,
+            ),
+          })
+        } else if (command.key === 'xrMovementScale') {
+          this.updateSettings({
+            xrMovementScale: nextPreset(
+              store.settings.xrMovementScale,
+              [0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4, 6, 8],
+              1,
+            ),
+          })
+        } else if (command.key === 'xrBoundaryRadius') {
+          this.updateSettings({
+            xrBoundaryRadius: nextPreset(
+              store.settings.xrBoundaryRadius,
+              [0.5, 1, 1.5, 2, 3, 4, 6, 8, 10],
+              2,
+            ),
+          })
+        } else if (command.key === 'xrBoundaryMargin') {
+          this.updateSettings({
+            xrBoundaryMargin: nextPreset(
+              store.settings.xrBoundaryMargin,
+              [0, 0.1, 0.2, 0.3, 0.5, 0.75, 1, 1.5, 2],
+              0.3,
+            ),
+          })
         }
         break
       case 'audioSource':
@@ -953,6 +1134,34 @@ export class VisualizerController {
         break
       case 'cancelLoad':
         this.cancelLoad()
+        break
+      case 'switchXrMode':
+        this.toggleXrMode(command.mode)
+        break
+      case 'recalibrateXr':
+        this.recalibrateXr()
+        break
+      case 'recenterXrView':
+        this.recenterXrView()
+        break
+      case 'adjustXrMovementScale':
+        this.adjustXrMovement({ scale: command.delta })
+        break
+      case 'adjustXrMovementSensitivity':
+        this.adjustXrMovement({ sensitivity: command.delta })
+        break
+      case 'toggleXrBoundary':
+        this.updateSettings({ xrShowBoundary: !store.settings.xrShowBoundary })
+        break
+      case 'adjustXrBoundaryRadius':
+        this.updateSettings({
+          xrBoundaryRadius: clampXrBoundaryRadius(store.settings.xrBoundaryRadius + command.delta),
+        })
+        break
+      case 'adjustXrBoundaryMargin':
+        this.updateSettings({
+          xrBoundaryMargin: clampXrBoundaryMargin(store.settings.xrBoundaryMargin + command.delta),
+        })
         break
     }
   }
@@ -1071,19 +1280,47 @@ export class VisualizerController {
       maxGapSeconds: pacing.maxGapSeconds,
       idleBudget: pacing.idleBudget,
       tail: pacing.tail,
+      // An uploaded MP3 defines the animation length exactly.
+      targetDuration: this.musicDuration(),
+    }
+  }
+
+  /** Track length in seconds while an MP3 is loaded, otherwise undefined. */
+  private musicDuration(): number | undefined {
+    const duration = this.musicSource?.duration
+    if (duration === undefined || !Number.isFinite(duration) || duration <= 0) return undefined
+    return duration
+  }
+
+  /** Rescale the running/fallback timeline to match the loaded track (or restore pacing). */
+  private applyMusicDuration(): void {
+    if (this.engine) {
+      this.engine.setScheduleOptions(this.scheduleOptions())
+      return
+    }
+    if (this.timeline) {
+      this.fallbackDuration = buildSchedule(this.timeline.commits, this.scheduleOptions()).duration
     }
   }
 
   /** Apply a visualization settings patch and push it to the engine. */
   updateSettings(patch: Partial<typeof store.settings>): void {
-    Object.assign(store.settings, patch)
+    const next = { ...patch }
+    if (next.xrMovementScale !== undefined) next.xrMovementScale = clampXrMovementScale(next.xrMovementScale)
+    if (next.xrMovementSensitivity !== undefined) {
+      next.xrMovementSensitivity = clampXrMovementSensitivity(next.xrMovementSensitivity)
+    }
+    if (next.xrBoundaryRadius !== undefined) next.xrBoundaryRadius = clampXrBoundaryRadius(next.xrBoundaryRadius)
+    if (next.xrBoundaryMargin !== undefined) next.xrBoundaryMargin = clampXrBoundaryMargin(next.xrBoundaryMargin)
+    if (next.xrShowBoundary !== undefined) next.xrShowBoundary = Boolean(next.xrShowBoundary)
+    Object.assign(store.settings, next)
     persistSettings()
     if (!this.engine) return
     this.engine.applyRendererSettings(this.rendererSettings())
     this.engine.applyCameraOptions(this.cameraOptions())
-    if (patch.sizeMode) this.engine.setSizeMode(patch.sizeMode)
-    if (patch.dynamicLayout !== undefined) this.engine.setDynamicLayout(patch.dynamicLayout)
-    if (patch.pacing) this.engine.setScheduleOptions(this.scheduleOptions())
+    if (next.sizeMode) this.engine.setSizeMode(next.sizeMode)
+    if (next.dynamicLayout !== undefined) this.engine.setDynamicLayout(next.dynamicLayout)
+    if (next.pacing) this.engine.setScheduleOptions(this.scheduleOptions())
   }
 
   /* ------------------------------------------------------------------ *
@@ -1109,6 +1346,7 @@ export class VisualizerController {
     }
 
     this.releaseMusic()
+    this.applyMusicDuration()
     store.music.loading = true
     store.music.error = null
     store.music.fileName = null
@@ -1136,13 +1374,19 @@ export class VisualizerController {
       store.music.fileName = file.name
       store.music.duration = source.duration
       store.music.loading = false
+      // The timeline is stretched/compressed so the animation ends exactly
+      // when the uploaded MP3 ends.
+      this.applyMusicDuration()
       this.syncMusic(true)
     } catch (error) {
       URL.revokeObjectURL(url)
       this.musicSource = null
+      this.musicAnalysis = null
       store.music.loading = false
       store.music.fileName = null
+      store.music.duration = 0
       store.music.error = `Could not read ${file.name}: ${(error as Error).message}`
+      this.applyMusicDuration()
     }
   }
 
@@ -1153,6 +1397,9 @@ export class VisualizerController {
     store.music.duration = 0
     store.music.loading = false
     store.music.error = null
+    // Return to the pacing-derived animation length.
+    this.applyMusicDuration()
+    this.syncMusic()
   }
 
   /**
@@ -1486,6 +1733,7 @@ export class VisualizerController {
         URL.revokeObjectURL(store.export.lastUrl)
         store.export.lastUrl = null
       }
+      this.lastExportBlob = null
 
       const settings = store.recording
       restoreTime = engine.position
@@ -1529,6 +1777,7 @@ export class VisualizerController {
         frameFactory: (request) => engine.renderExportFrame(request),
       })
       store.export.lastUrl = URL.createObjectURL(result.blob)
+      this.lastExportBlob = result.blob
       store.export.lastExtension = result.extension
       store.export.lastLabel = `${result.choice.label}${result.choice.hardwareAccelerated ? ' · hardware' : ''}${result.audio ? ' · music' : ''}`
       store.export.lastBytes = result.bytes
@@ -1562,7 +1811,7 @@ export class VisualizerController {
     const name = `${this.downloadLabel()}-gource-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}`
     downloadRecording(
       {
-        blob: new Blob(),
+        blob: this.lastExportBlob ?? new Blob(),
         url,
         mimeType: store.export.lastExtension === 'mp4' ? 'video/mp4' : 'video/webm',
         extension: store.export.lastExtension,
@@ -1599,6 +1848,7 @@ export class VisualizerController {
       URL.revokeObjectURL(store.recording.lastUrl)
       store.recording.lastUrl = null
     }
+    this.lastRecordingBlob = null
     store.recording.error = null
     // Live capture runs at 60 fps and follows the playback speed, capturing the
     // composited canvas so the panels (timeline, overview, activity) are in the
@@ -1652,6 +1902,7 @@ export class VisualizerController {
     if (result) {
       this.recorder.complete(result, frames, simulated)
       store.recording.lastUrl = result.url
+      this.lastRecordingBlob = result.blob
       store.recording.lastExtension = result.extension
       store.recording.lastBytes = result.bytes
       store.recording.lastFrames = result.frames
@@ -1685,7 +1936,7 @@ export class VisualizerController {
     const name = `${this.downloadLabel()}-gource-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}`
     downloadRecording(
       {
-        blob: new Blob(),
+        blob: this.lastRecordingBlob ?? new Blob(),
         url,
         mimeType: store.recording.mimeType,
         extension: store.recording.lastExtension,
@@ -1740,6 +1991,8 @@ export class VisualizerController {
 
   backToLanding(): void {
     this.cancelLoad()
+    this.stopAr()
+    this.setArVideo(null)
     this.resetEngine()
     // Back to the landing view: the microphone must not stay open.
     this.stopMicrophone()
@@ -1769,6 +2022,7 @@ export class VisualizerController {
   }
 
   private resetEngine(): void {
+    if (store.ui.arActive || this.pageAr.running) this.stopAr()
     if (this.recorder) {
       void this.recorder.cancel()
       this.recorder = null
@@ -1778,6 +2032,8 @@ export class VisualizerController {
     this.musicPlayer.pause()
     store.recording.active = false
     store.recording.progress = null
+    this.lastExportBlob = null
+    this.lastRecordingBlob = null
     this.engine?.dispose()
     this.engine = null
   }
@@ -1829,6 +2085,15 @@ interface SourceLoad {
 
 function dedupe(values: string[]): string[] {
   return [...new Set(values)]
+}
+
+/** Cycle through ordered preset values, picking the first one above current. */
+function nextPreset(current: number, presets: readonly number[], fallback: number): number {
+  if (!Number.isFinite(current)) return fallback
+  for (const value of presets) {
+    if (value > current + 1e-6) return value
+  }
+  return presets[0] ?? fallback
 }
 
 /** Turn a `getUserMedia` failure into a message the music panel can show. */

@@ -1,13 +1,20 @@
 /**
- * Deterministic layout for the repository tree — planar (2D).
+ * Planar (2D) layout helpers and a faithful port of Gource's directory/file
+ * positioning physics.
  *
- * Positions are derived purely from a node's path (and recursively from its
- * parent's position), never from arrival order. That makes the layout stable
- * when history is filtered, when commits are loaded incrementally, or when the
- * user seeks around: the same path is always in the same place.
+ * The static layout helpers at the top are used when the dynamic layout is
+ * disabled. The Gource section below follows the original implementation in
+ * `src/dirnode.cpp` and `src/file.cpp` of Gource:
  *
- * Everything lives on the XY plane; `z` is kept at 0 so the geometry helpers
- * stay interchangeable with the rest of the pipeline.
+ *  - directory areas/radii (`RDirNode::calcRadius`),
+ *  - file ring destinations (`RDirNode::updateFilePositions` / `calcFileDest`),
+ *  - directory forces (`RDirNode::applyForces` / `applyForceDir`),
+ *  - directory integration (`RDirNode::move`),
+ *  - file easing (`RFile::logic`),
+ *  - deterministic starting positions and hashing (`RDirNode::setInitialPosition`,
+ *    `vec2Hash` from Core/stringhash.cpp).
+ *
+ * Everything lives on the XY plane; `z` is kept at 0.
  */
 
 export interface Vec2 {
@@ -22,7 +29,7 @@ export interface Vec3 {
   z: number
 }
 
-/** FNV-1a hash, stable across runs and platforms. */
+/** FNV-1a hash, stable across runs and platforms (static layout / visuals). */
 export function hashString(text: string): number {
   let hash = 0x811c9dc5
   for (let index = 0; index < text.length; index += 1) {
@@ -44,19 +51,57 @@ export const LAYOUT = {
   distancePerDepth: 2.4,
   /** Innermost radius at which a directory's files start (static layout). */
   fileRingRadius: 1.1,
-  /** How fast nodes ease towards a new layout position (per second). */
+  /** How fast nodes ease towards a new static layout position (per second). */
   reflowRate: 4.5,
-  /** Node radii (world units, before the file-size scale is applied). */
-  dirRadius: 0.5,
-  fileRadius: 0.34,
+  /** Visual sphere radii (world units). Gource's own file/physics dimensions are in GOURCE. */
+  dirRadius: 2.0,
+  fileRadius: 2.72,
   /** Root node scale multiplier. */
-  rootRadius: 1.1,
-  /**
-   * Smallest and largest file circle radii after size scaling. Kept compact so a
-   * folder's rings stay dense.
-   */
-  minFileRadius: 0.08,
-  maxFileRadius: 0.75,
+  rootRadius: 1.15,
+  /** Log size mapping bounds for file spheres. */
+  minFileRadius: 1.2,
+  maxFileRadius: 4.2,
+}
+
+/**
+ * Original Gource dimensions and constants (Gource world units).
+ *
+ * They are deliberately reproduced verbatim so the physics is numerically the
+ * same as Gource's `RDirNode` / `RFile`, including the slightly different
+ * wording of the two radius formulas:
+ *   dir_radius    = max(1, sqrt(dir_area)) * 1.5
+ *   parent_radius = max(1, sqrt(total_file_area) * 1.5)
+ */
+export const GOURCE = {
+  /** gGourceFileDiameter (file.cpp). */
+  fileDiameter: 8.0,
+  /** RFile visual size = fileDiameter * 1.05, radius = size * 0.5. */
+  fileSize: 8.4,
+  fileRadius: 4.2,
+  /** Radius used for area accounting: fileDiameter * 0.5. */
+  paddedFileRadius: 4.0,
+  /** Area reserved by one file in a directory. */
+  fileArea: Math.PI * 4.0 * 4.0,
+  /** gGourceDirPadding (dirnode.cpp). */
+  dirPadding: 1.5,
+  /** gGourceForceGravity (dirnode.cpp). */
+  gravity: 10.0,
+  /** Default elasticity (gGourceSettings.elasticity, default 0.0). */
+  elasticity: 0.0,
+  /** RFile::speed (file.cpp). */
+  fileSpeed: 5.0,
+  /** gStringHashSeed (Core/stringhash.cpp default). */
+  hashSeed: 31,
+  /** gGourceMaxQuadTreeDepth (gource.cpp). */
+  maxQuadTreeDepth: 6,
+  /** Minimum directory/own radius in Gource units. */
+  minRadius: 1.0,
+  /** Default Gource frame cap max_tick_rate = 1/60. */
+  maxStep: 1 / 60,
+  /** Physics steps used when a snapshot has to settle immediately (seek/filter). */
+  settleSteps: 180,
+  /** Extra clearance between the enclosing circles of two project volumes. */
+  projectGap: 6.0,
 }
 
 export function depthOfPath(path: string): number {
@@ -69,7 +114,7 @@ export function depthOfPath(path: string): number {
 const GOLDEN = 2.399963229728653
 
 /**
- * Position of a directory node relative to its parent directory.
+ * Position of a directory node relative to its parent directory (static layout).
  * The angle is hashed from the full path, with a golden-angle term so sibling
  * directories spread around the parent instead of stacking on one axis.
  */
@@ -81,8 +126,8 @@ export function directoryOffset(path: string, depth: number): Vec3 {
 }
 
 /**
- * Position of a file node relative to its directory when the dynamic ring
- * layout is disabled (or before a directory has been laid out).
+ * Position of a file node relative to its directory when the dynamic layout is
+ * disabled (or before a directory has been laid out).
  */
 export function fileOffset(path: string): Vec3 {
   const angle = hashUnit(path, 11) * Math.PI * 2
@@ -106,402 +151,432 @@ export function lerpVec(a: Vec3, b: Vec3, t: number): Vec3 {
 
 export const ORIGIN: Vec3 = { x: 0, y: 0, z: 0 }
 
+/* -------------------------------------------------------------------------- *
+ * Gource hashing (Core/stringhash.cpp)
+ * -------------------------------------------------------------------------- */
+
 /**
- * Gource's layout model, generalised to files of different sizes.
+ * Gource's `stringHash`:
  *
- * Mirrors `RDirNode::calcRadius`, `RDirNode::updateFilePositions`,
- * `RDirNode::calcFileDest` and `RDirNode::applyForces` from the original Gource
- * source (src/dirnode.cpp), with the one difference this project asks for: files
- * have a size, so every "one file diameter" step in the original becomes a step
- * based on the actual circle radii.
+ *   int val = 0; int n = str.size();
+ *   for (int i = 0; i < n; i++) val = val + str[i] * (gStringHashSeed ^ (n - i));
+ *   if (val < 0) val = -val;
  *
- *  - A directory's radius is the square root of the area its subtree needs times
- *    a padding factor (`radius = sqrt(area) * 1.5`). That is what keeps the tree
- *    compact: the extent grows with sqrt(files), not with nesting depth.
- *  - Files are grouped on concentric rings around their directory, one file
- *    diameter apart, each ring holding as many files as its circumference
- *    allows, spread evenly with a half-slot offset.
- *  - Directories are placed by relaxing Gource's four forces.
+ * `int` is 32-bit and overflow wraps (via Math.imul here).
  */
-export const GOURCE = {
-  /** Padding applied to sqrt(area) when computing a directory radius. */
-  dirPadding: 1.5,
-  /** Gource's gravity constant: pulls a node to its ideal distance from its parent. */
-  gravity: 10,
-  /** Minimum radius of a directory node's cluster (rarely reached, as in Gource). */
-  minDirRadius: 0.5,
-  /** Minimum radius of the area a directory's own files occupy. */
-  minOwnRadius: 0.5,
-  /** Free space kept between neighbouring file circles. */
-  fileGap: 0.35,
-  /** Free space kept between the clusters of two directories. */
-  collisionGap: 0.06,
-  /** Extra clearance between the enclosing circles of two project volumes. */
-  projectGap: 0.6,
-  /** Projection sweeps per per-commit relaxation, and per full reflow. */
-  relaxSweeps: 12,
-  reflowAllSweeps: 48,
-  /** Relaxation steps per layout update, and the step size. */
-  relaxSteps: 16,
-  /**
-   * Run the forces every Nth commit. The projection still runs after every
-   * commit, so nothing ever overlaps; the folders just take a few commits to
-   * drift into their final places, which the easing hides anyway.
-   */
-  relaxEvery: 4,
-  relaxDt: 1 / 30,
-  /**
-   * Work cap for one relaxation call, in node-steps. A big tree relaxes with
-   * fewer steps per commit instead of stalling the playback.
-   */
-  relaxBudget: 1200,
-  /** Steps requested for a full reflow (seeks, size changes), work cap allowing. */
-  reflowAllSteps: 400,
+const utf8 = new TextEncoder()
+
+export function gourceStringHash(text: string, seed = GOURCE.hashSeed): number {
+  // Gource iterates a std::string (UTF-8 bytes); on the usual signed-char
+  // platform each byte 0x80..0xff contributes as a negative int.
+  const bytes = utf8.encode(text)
+  let val = 0
+  const n = bytes.length
+  for (let index = 0; index < n; index += 1) {
+    const code = (bytes[index] << 24) >> 24
+    const term = (seed ^ (n - index)) | 0
+    val = (val + Math.imul(code, term)) | 0
+  }
+  if (val < 0) val = -val
+  return val
 }
 
-/** Area a circle of this radius occupies (Gource counts file area as pi r^2). */
-export function fileArea(radius: number): number {
-  return Math.PI * radius * radius
+/** Core/vectors.cpp `normalise`: returns v unchanged for a zero vector. */
+export function normalise(x: number, y: number): Vec2 {
+  const length = Math.sqrt(x * x + y * y)
+  if (length > 0) return { x: x / length, y: y / length }
+  return { x, y }
 }
 
-/** Directory radius from the area of its whole subtree: Gource's sqrt(area) * padding. */
-export function dirRadiusFor(area: number, minRadius = GOURCE.minDirRadius): number {
-  return Math.max(minRadius, Math.sqrt(Math.max(0, area)) * GOURCE.dirPadding)
+/** Core/stringhash.cpp `vec2Hash`. */
+export function gourceVec2Hash(text: string, seed = GOURCE.hashSeed): Vec2 {
+  const hash = gourceStringHash(text, seed)
+  const x = ((Math.trunc(hash / 7) % 255) - 127) | 0
+  const y = ((Math.trunc(hash / 3) % 255) - 127) | 0
+  return normalise(x, y)
 }
 
-export interface RingFile {
-  key: string
-  radius: number
+/* -------------------------------------------------------------------------- *
+ * Gource radii (RDirNode::calcRadius)
+ * -------------------------------------------------------------------------- */
+
+/** Directory area from its whole subtree: `max(1, sqrt(area)) * 1.5`. */
+export function gourceDirRadius(area: number): number {
+  return Math.max(GOURCE.minRadius, Math.sqrt(Math.max(0, area))) * GOURCE.dirPadding
 }
 
-export interface RingPosition {
+/**
+ * Radius of a directory's own files: `max(1, sqrt(area) * 1.5)`.
+ * This is Gource's `parent_radius`, which children are placed against.
+ */
+export function gourceParentRadius(ownFileArea: number): number {
+  return Math.max(GOURCE.minRadius, Math.sqrt(Math.max(0, ownFileArea)) * GOURCE.dirPadding)
+}
+
+/* -------------------------------------------------------------------------- *
+ * Gource file rings (RDirNode::updateFilePositions / calcFileDest)
+ * -------------------------------------------------------------------------- */
+
+export interface GourceFilePlacement {
+  /** Local destination relative to the directory (dest * distance). */
   x: number
   y: number
-  /** Which ring the file ended up on (1 = innermost). */
+  /** Ring distance d in Gource units. */
+  distance: number
+  /** Unit destination vector. */
+  destX: number
+  destY: number
+  /** Zero-based ring number (0 = first file at the directory centre). */
   ring: number
 }
 
 /**
- * Place a directory's files on concentric rings, the way Gource groups the files
- * of one folder.
- *
- * Ring radii step outwards by one "file diameter" and each ring holds as many
- * files as fit around its circumference. Slots are proportional to each file's
- * own diameter, so a big file gets the room it needs.
+ * `RDirNode::calcFileDest`: place `fileNo` of `maxFiles` evenly around a ring.
+ * Gource uses `(sin(2π f), cos(2π f))` with a half-slot offset.
  */
-export function placeFilesInRings(
-  files: readonly RingFile[],
-  options: { innerRadius: number; spacing?: number; gap?: number },
-): RingPosition[] {
-  const positions: RingPosition[] = []
-  if (files.length === 0) return positions
-  const gap = options.gap ?? GOURCE.fileGap
-  let widest = 0
-  for (const file of files) widest = Math.max(widest, file.radius)
-  const spacing = options.spacing ?? widest * 2 + gap
-  // The innermost ring clears both the directory node and the widest circle.
-  const base = options.innerRadius + widest + gap
-  /** Angle a circle of this radius takes up on a ring of that radius. */
-  const widthOf = (radius: number, ringRadius: number): number =>
-    2 * Math.asin(Math.min(1, (radius + gap * 0.5) / Math.max(1e-6, ringRadius)))
-
-  let index = 0
-  let ring = 1
-  while (index < files.length) {
-    // Gource starts the first ring at the directory and steps outwards by one
-    // file diameter; we start just outside the directory node so the folder ring
-    // itself stays visible.
-    const radius = base + (ring - 1) * spacing
-    const start = index
-    // Capacity of this ring: as many circles as fit around its circumference.
-    let arc = 0
-    while (index < files.length) {
-      const width = widthOf(files[index].radius, radius)
-      if (arc + width > Math.PI * 2 + 1e-9) break
-      arc += width
-      index += 1
-    }
-    if (index === start) {
-      // One circle too wide for this ring: it gets the ring to itself.
-      index += 1
-    }
-    const count = index - start
-    // Half-slot offset on even rings, like Gource's even distribution.
-    let cursor = ring % 2 === 0 ? Math.PI / count : 0
-    for (let slot = 0; slot < count; slot += 1) {
-      const file = files[start + slot]
-      const width = widthOf(file.radius, radius)
-      const angle = cursor + width * 0.5
-      positions[start + slot] = { x: Math.cos(angle) * radius, y: Math.sin(angle) * radius, ring }
-      cursor += width
-    }
-    ring += 1
-  }
-  return positions
+export function gourceCalcFileDest(maxFiles: number, fileNo: number): Vec2 {
+  const count = Math.max(1, maxFiles)
+  const arc = 1.0 / count
+  const frac = arc * 0.5 + arc * fileNo
+  return { x: Math.sin(frac * Math.PI * 2.0), y: Math.cos(frac * Math.PI * 2.0) }
 }
 
-export interface ForceNode {
+/**
+ * Exact port of `RDirNode::updateFilePositions` for the visible files of one
+ * directory. Gource iterates its file list in insertion order, skipping hidden
+ * files; the returned array therefore corresponds to visible files in order.
+ *
+ * The first file sits at distance 0 (directory centre), then rings step
+ * outwards by one file diameter (8 units) with capacities floor(diameter * π):
+ * 1, 6, 9, 12, ...
+ */
+export function gourceUpdateFilePositions(visibleFiles: number): GourceFilePlacement[] {
+  const placements: GourceFilePlacement[] = []
+  if (visibleFiles <= 0) return placements
+
+  let maxFiles = 1
+  let diameter = 1
+  let fileNo = 0
+  let d = 0.0
+  let ring = 0
+  let filesLeft = visibleFiles
+
+  while (filesLeft > 0) {
+    // Gource processes one visible file per loop iteration.
+    const dest = gourceCalcFileDest(maxFiles, fileNo)
+    const px = dest.x * d
+    const py = dest.y * d
+    placements.push({
+      x: px === 0 ? 0 : px,
+      y: py === 0 ? 0 : py,
+      distance: d,
+      destX: dest.x,
+      destY: dest.y,
+      ring,
+    })
+
+    filesLeft -= 1
+    fileNo += 1
+
+    if (fileNo >= maxFiles) {
+      diameter += 1
+      d += GOURCE.fileDiameter
+      maxFiles = Math.max(1, Math.trunc(diameter * Math.PI))
+      if (filesLeft < maxFiles) {
+        maxFiles = filesLeft
+      }
+      fileNo = 0
+      ring += 1
+      // Gource can end with maxFiles == 0 on the final file; the loop ends.
+      if (maxFiles > 0 && filesLeft > 0 && fileNo >= maxFiles) {
+        // Defensive: never loop without progress.
+        maxFiles = Math.max(1, maxFiles)
+      }
+    }
+  }
+
+  return placements
+}
+
+/* -------------------------------------------------------------------------- *
+ * Gource directory forces (RDirNode::applyForces / applyForceDir)
+ * -------------------------------------------------------------------------- */
+
+export interface GourceDirNode {
   id: number
-  /** -1 for the root. */
+  /** Parent directory id, -1 for the root. */
   parent: number
   children: number[]
-  /** Radius of the area this node's own files occupy (Gource's `parent_radius`). */
-  ownRadius: number
-  /** Radius of this node's whole subtree (Gource's `dir_radius`). */
-  dirRadius: number
-  /**
-   * Radius used to keep nodes apart. Defaults to `dirRadius` (Gource sizes the
-   * collision by the area of the subtree), but a caller can pass the actual
-   * extent of the node's own files, which is larger for tiny folders.
-   */
-  collisionRadius?: number
-  /** Same, for the area the node's own files occupy. Defaults to `ownRadius`. */
-  ownCollisionRadius?: number
   x: number
   y: number
+  /** RDirNode::getRadius() = dir_radius (whole subtree). */
+  dirRadius: number
+  /** RDirNode::getParentRadius() = parent_radius (this node's own files). */
+  ownRadius: number
+  /** Gource isVisible()/non-empty: participates in the quadtree and sibling repulsion. */
   visible: boolean
-  /**
-   * Keep this node at its assigned position. Used for project volume roots,
-   * whose slots are laid out explicitly instead of being pushed around by
-   * sibling repulsion.
-   */
+  /** Extension used for multi-project volumes that stay in explicit ring slots. */
   fixed?: boolean
+  accelX: number
+  accelY: number
+  prevAccelX: number
+  prevAccelY: number
 }
 
 /**
- * Deterministic pseudo-random offset for a path (Gource uses `vec2Hash`), used to
- * give a brand new directory its starting position.
+ * Deterministic replacement for Gource's `rand()` in the coincident-node branch
+ * of `applyForceDir`. Gource uses `(rand()%100-50, rand()%100-50)`; keeping the
+ * same range and unit normalisation but deriving it from the node pair keeps
+ * web-gource's deterministic replay contract.
  */
-export function hashOffset(path: string, scale = 4): { x: number; y: number } {
-  const angle = hashUnit(path, 41) * Math.PI * 2
-  const length = scale * (0.35 + hashUnit(path, 42) * 0.65)
-  return { x: Math.cos(angle) * length, y: Math.sin(angle) * length }
+function coincidentDirection(a: number, b: number): Vec2 {
+  const hash = gourceVec2Hash(`${a}:${b}`, GOURCE.hashSeed + 1)
+  if (Math.abs(hash.x) + Math.abs(hash.y) > 1e-6) return hash
+  const angle = ((Math.imul(a + 1, 1103515245) + b * 12345) >>> 0) % 360 * (Math.PI / 180)
+  return normalise(Math.cos(angle), Math.sin(angle))
+}
+
+function isAncestor(
+  ancestorId: number,
+  nodeId: number,
+  byId: Map<number, GourceDirNode>,
+): boolean {
+  let current = byId.get(nodeId)
+  let guard = 0
+  while (current && current.parent >= 0 && guard < 512) {
+    if (current.parent === ancestorId) return true
+    current = byId.get(current.parent)
+    guard += 1
+  }
+  return false
+}
+
+function applyForceDir(self: GourceDirNode, other: GourceDirNode): void {
+  if (other.id === self.id) return
+  const dx = other.x - self.x
+  const dy = other.y - self.y
+  const posd2 = dx * dx + dy * dy
+  const sumRadius = self.dirRadius + other.dirRadius
+  const distance2 = posd2 - sumRadius * sumRadius
+  // Original: if (distance2 > 0.0) return; touching counts as overlap.
+  if (distance2 > 0) return
+
+  const posd = Math.sqrt(posd2)
+  const dist = posd - self.dirRadius - other.dirRadius
+
+  if (posd < 0.00001) {
+    const n = coincidentDirection(self.id, other.id)
+    self.accelX += n.x
+    self.accelY += n.y
+    return
+  }
+
+  const n = normalise(dx, dy)
+  self.accelX += dist * n.x
+  self.accelY += dist * n.y
 }
 
 /**
- * Relax directory positions with Gource's forces (dirnode.cpp
- * `RDirNode::applyForces`):
+ * Faithful port of `RDirNode::applyForces` (for all nodes in one pass).
  *
- *  1. gravity towards the ideal clearance from the parent,
- *  2. a push along the parent's own direction, so children fan outwards,
- *  3. repulsion from siblings, scaled by the parent's radius over its child
- *     count — this is what spreads a folder's subfolders around it,
- *  4. overlap resolution against every nearby directory.
- *
- * Gource resolves (4) with a spring that is much weaker than its gravity, so
- * crowded parents end up with overlapping clusters. Here every step ends with a
- * projection sweep instead: bodies that overlap are pushed apart by the smallest
- * distance that clears them. The layout keeps Gource's look — folders fan out and
- * settle at their ideal distance — but nothing ever overlaps.
- *
- * Positions are updated in place, and the result depends only on the tree shape
- * and the radii, so the same history always relaxes to the same layout.
+ * `nodes` must contain every directory (including the root, parent -1). Only
+ * visible, non-fixed, non-root nodes receive forces, but fixed/ancestor nodes
+ * still participate as collision targets exactly as Gource's quadtree items do.
+ * A broadphase sweep replaces the QuadTree; the force equations are identical.
  */
-export function relaxDirectories(
-  nodes: ForceNode[],
-  options: { steps?: number; dt?: number; gravity?: number; sweeps?: number; gap?: number } = {},
-): void {
-  const steps = options.steps ?? GOURCE.relaxSteps
-  const dt = options.dt ?? GOURCE.relaxDt
-  const gravity = options.gravity ?? GOURCE.gravity
-  const maxSweeps = options.sweeps ?? GOURCE.relaxSweeps
-  const gap = options.gap ?? 0
-  const byId = new Map<number, ForceNode>()
-  const collide = new Map<number, number>()
-  const ownCollide = new Map<number, number>()
-  let widest = 0
-  let radiusSum = 0
-  let counted = 0
+export function gourceApplyForces(nodes: GourceDirNode[], gravity = GOURCE.gravity): void {
+  if (nodes.length === 0) return
+  const byId = new Map<number, GourceDirNode>()
   for (const node of nodes) {
-    const collideRadius = node.collisionRadius ?? node.dirRadius
+    node.accelX = 0
+    node.accelY = 0
     byId.set(node.id, node)
-    collide.set(node.id, collideRadius)
-    ownCollide.set(node.id, node.ownCollisionRadius ?? node.ownRadius)
-    if (!node.visible) continue
-    widest = Math.max(widest, collideRadius)
-    radiusSum += collideRadius
-    counted += 1
   }
-  const median = counted > 0 ? radiusSum / counted : 1
-  // The grid is sized for the common node; a rare huge node scans more cells.
-  const cell = Math.max(1, median * 3)
-  const root = nodes.find((node) => node.parent < 0)
-  /**
-   * True when one of the two is an ancestor of the other. A node is allowed to
-   * sit inside the cluster of its ancestors (that is what keeps a deep tree
-   * compact); it only has to clear the ancestor's own files.
-   */
-  const related = (a: ForceNode, b: ForceNode): boolean => {
-    let current = a.parent
-    let guard = 0
-    while (current >= 0 && guard < 512) {
-      if (current === b.id) return true
-      const parent = byId.get(current)
-      if (!parent) return false
-      current = parent.parent
-      guard += 1
+
+  const active = nodes.filter((node) => node.visible)
+  if (active.length === 0) return
+
+  // Broadphase: Gource's QuadTree visits every item whose bounds (pos ± radius)
+  // overlap this node's quadItemBounds. A sweep over minX reproduces that set.
+  const sorted = [...active].sort((a, b) => a.x - a.dirRadius - (b.x - b.dirRadius) || a.id - b.id)
+  for (let i = 0; i < sorted.length; i += 1) {
+    const a = sorted[i]
+    const aMinX = a.x - a.dirRadius
+    const aMaxX = a.x + a.dirRadius
+    const aMinY = a.y - a.dirRadius
+    const aMaxY = a.y + a.dirRadius
+    for (let j = i + 1; j < sorted.length; j += 1) {
+      const b = sorted[j]
+      const bMinX = b.x - b.dirRadius
+      if (bMinX > aMaxX) break
+      const bMaxX = b.x + b.dirRadius
+      if (bMaxX < aMinX) continue
+      const bMinY = b.y - b.dirRadius
+      const bMaxY = b.y + b.dirRadius
+      if (bMaxY < aMinY || bMinY > aMaxY) continue
+
+      // DirForceFunctor exclusions: self, parent, child, ancestor, descendant.
+      if (a.parent === b.id || b.parent === a.id) continue
+      if (isAncestor(a.id, b.id, byId) || isAncestor(b.id, a.id, byId)) continue
+
+      if (!a.fixed && a.parent >= 0) applyForceDir(a, b)
+      if (!b.fixed && b.parent >= 0) applyForceDir(b, a)
     }
-    return false
   }
-  // Visible children per parent: the sibling force needs them every step.
-  const siblingList = new Map<number, ForceNode[]>()
+
   for (const node of nodes) {
-    if (!node.visible || node.fixed) continue
+    if (!node.visible || node.fixed || node.parent < 0) continue
     const parent = byId.get(node.parent)
     if (!parent) continue
-    const list = siblingList.get(node.parent)
-    if (list) list.push(node)
-    else siblingList.set(node.parent, [node])
-  }
 
-  for (let step = 0; step < steps; step += 1) {
-    for (const node of nodes) {
-      if (!node.visible || node.parent < 0 || node.fixed) continue
-      const parent = byId.get(node.parent)
-      if (!parent) continue
-      const nodeRadius = collide.get(node.id) ?? node.dirRadius
-      const parentOwn = ownCollide.get(parent.id) ?? parent.ownRadius
-      let ax = 0
-      let ay = 0
+    // Always call on parent no matter how far away (DirForceFunctor skips it).
+    applyForceDir(node, parent)
 
-      // 1. Gravity towards the ideal clearance from the parent.
-      let dx = parent.x - node.x
-      let dy = parent.y - node.y
-      let distance = Math.hypot(dx, dy)
-      if (distance < 1e-4) {
-        dx = 0
-        dy = -1
-        distance = 1e-4
-      }
-      const clearance = distance - (nodeRadius + parentOwn)
-      ax += gravity * clearance * (dx / distance)
-      ay += gravity * clearance * (dy / distance)
+    // Gravity towards the ideal clearance from the parent.
+    const parentDist =
+      Math.hypot(parent.x - node.x, parent.y - node.y) - (node.dirRadius + parent.ownRadius)
+    const toParent = normalise(parent.x - node.x, parent.y - node.y)
+    node.accelX += gravity * parentDist * toParent.x
+    node.accelY += gravity * parentDist * toParent.y
 
-      // 2. Push along the parent's own direction so children sit outside it.
-      const grandparent = parent.parent >= 0 ? byId.get(parent.parent) : undefined
-      if (grandparent) {
-        let ex = parent.x - grandparent.x
-        let ey = parent.y - grandparent.y
-        const edge = Math.hypot(ex, ey)
-        if (edge > 1e-4) {
-          ex /= edge
-          ey /= edge
-          // Gource: parent->getRadius() + getRadius(), i.e. the subtree radii.
-          const target = parent.dirRadius + node.dirRadius
-          ax += parent.x + target * ex - node.x
-          ay += parent.y + target * ey - node.y
-        }
-      }
-
-      // 3. Siblings: spread around the parent, scaled by its radius.
-      const siblings = siblingList.get(node.parent)
-      if (siblings && siblings.length > 1) {
-        let sx = 0
-        let sy = 0
-        for (const sibling of siblings) {
-          if (sibling.id === node.id) continue
-          const ddx = sibling.x - node.x
-          const ddy = sibling.y - node.y
-          const length = Math.hypot(ddx, ddy)
-          if (length < 1e-4) continue
-          sx -= ddx / length
-          sy -= ddy / length
-        }
-        const slice = (parent.dirRadius * Math.PI) / (siblings.length + 1)
-        ax += sx * slice
-        ay += sy * slice
-      }
-
-      node.x += ax * dt
-      node.y += ay * dt
+    // Push along the parent_parent -> parent normal by (parent radius + own radius).
+    const grandparent = parent.parent >= 0 ? byId.get(parent.parent) : undefined
+    if (grandparent) {
+      const edgeX = parent.x - grandparent.x
+      const edgeY = parent.y - grandparent.y
+      const edgeNormal = normalise(edgeX, edgeY)
+      const destX = parent.x + (parent.dirRadius + node.dirRadius) * edgeNormal.x - node.x
+      const destY = parent.y + (parent.dirRadius + node.dirRadius) * edgeNormal.y - node.y
+      node.accelX += destX
+      node.accelY += destY
     }
 
-    if (root) {
-      root.x = 0
-      root.y = 0
+    // Sibling repulsion, scaled by the parent circumference / visible children.
+    const siblings = parent.children
+    if (siblings.length > 0) {
+      let sibX = 0
+      let sibY = 0
+      let visible = 1
+      for (const siblingId of siblings) {
+        const sibling = byId.get(siblingId)
+        if (!sibling || sibling.id === node.id) continue
+        if (!sibling.visible) continue
+        visible += 1
+        const n = normalise(sibling.x - node.x, sibling.y - node.y)
+        sibX -= n.x
+        sibY -= n.y
+      }
+      if (visible > 1) {
+        const sliceSize = (parent.dirRadius * Math.PI) / (visible + 1)
+        node.accelX += sibX * sliceSize
+        node.accelY += sibY * sliceSize
+      }
     }
   }
+}
 
-  // 4. Projection: separate whatever still overlaps. Gource resolves overlaps
-  // with a spring that is far weaker than its gravity, so crowded parents keep
-  // overlapping clusters; projecting instead makes the layout collision free
-  // while the forces above still decide where folders want to sit.
-  if (maxSweeps > 0) {
-    const grid = new Map<number, ForceNode[]>()
-    const key = (gx: number, gy: number): number => (gx + 8192) * 16384 + (gy + 8192)
-    for (let sweep = 0; sweep < maxSweeps; sweep += 1) {
-      grid.clear()
-      for (const node of nodes) {
-        if (!node.visible || node.parent < 0) continue
-        const k = key(Math.floor(node.x / cell), Math.floor(node.y / cell))
-        const bucket = grid.get(k)
-        if (bucket) bucket.push(node)
-        else grid.set(k, [node])
-      }
-      let resolved = 0
-      for (const node of nodes) {
-        if (!node.visible || node.parent < 0) continue
-        const nodeRadius = collide.get(node.id) ?? node.dirRadius
-        const cx = Math.floor(node.x / cell)
-        const cy = Math.floor(node.y / cell)
-        const range = 1 + Math.floor((nodeRadius + widest) / cell)
-        for (let gx = cx - range; gx <= cx + range; gx += 1) {
-          for (let gy = cy - range; gy <= cy + range; gy += 1) {
-            // Each pair is handled once: only the cells at or after the node's own.
-            if (gy < cy || (gy === cy && gx < cx)) continue
-            const bucket = grid.get(key(gx, gy))
-            if (!bucket) continue
-            for (const other of bucket) {
-              // Each pair is handled once: cells before the node's own are
-              // skipped, and inside the node's own cell only higher ids are.
-              if (other.id === node.id) continue
-              if (gx === cx && gy === cy && other.id < node.id) continue
-              let ox = other.x - node.x
-              let oy = other.y - node.y
-              let length = Math.hypot(ox, oy)
-              const otherRadius = collide.get(other.id) ?? other.dirRadius
-              let sum = nodeRadius + otherRadius + gap
-              if (length < sum) {
-                // Ancestor and descendant only have to clear the ancestor's own
-                // files; every other pair clears full clusters.
-                if (related(node, other)) sum = nodeRadius + (ownCollide.get(other.id) ?? other.ownRadius) + gap
-                else if (related(other, node)) sum = (ownCollide.get(node.id) ?? node.ownRadius) + otherRadius + gap
-              }
-              if (length >= sum) continue
-              if (node.fixed && other.fixed) continue
-              if (length < 1e-4) {
-                // Coincident bodies: push them apart deterministically.
-                const angle = hashUnit(String(node.id), 7) * Math.PI * 2
-                ox = Math.cos(angle)
-                oy = Math.sin(angle)
-                length = 1e-4
-              }
-              // Anchored project roots never move; their neighbours take the
-              // whole correction instead of splitting it.
-              const share = node.fixed || other.fixed ? 1 : 0.5
-              const push = (sum - length) * share
-              const ux = (ox / length) * push
-              const uy = (oy / length) * push
-              if (!node.fixed) {
-                node.x -= ux
-                node.y -= uy
-              }
-              if (!other.fixed) {
-                other.x += ux
-                other.y += uy
-              }
-              resolved += 1
-            }
-          }
-        }
-      }
-      if (root) {
-        root.x = 0
-        root.y = 0
-      }
-      if (resolved === 0) break
-    }
+/**
+ * Faithful port of `RDirNode::move`:
+ *
+ *   pos += accel * dt;
+ *   if (elasticity > 0) { ... prev_accel blend ... pos += accel3; }
+ *   accel = 0;
+ *
+ * Note Gource adds the elasticity term without multiplying by dt.
+ */
+export function gourceMoveDir(node: GourceDirNode, dt: number, elasticity = GOURCE.elasticity): void {
+  if (node.parent < 0) return
+  node.x += node.accelX * dt
+  node.y += node.accelY * dt
+  if (elasticity > 0) {
+    const diffX = node.accelX - node.prevAccelX
+    const diffY = node.accelY - node.prevAccelY
+    const m = dt * elasticity
+    const accel3X = node.prevAccelX * (1 - m) + diffX * m
+    const accel3Y = node.prevAccelY * (1 - m) + diffY * m
+    node.x += accel3X
+    node.y += accel3Y
+    node.prevAccelX = accel3X
+    node.prevAccelY = accel3Y
   }
+  node.accelX = 0
+  node.accelY = 0
+}
+
+/**
+ * `RDirNode::setInitialPosition`.
+ *
+ * `abspath` should be Gource's directory path with a trailing slash (RDirNode
+ * normalises every path that way). `parentParentPos` is null when the parent is
+ * the root.
+ */
+export function gourceInitialPosition(
+  abspath: string,
+  parentPos: Vec2,
+  parentParentPos: Vec2 | null,
+): Vec2 {
+  const pos = { x: parentPos.x, y: parentPos.y }
+  if (parentParentPos) {
+    const parentNormal = normalise(parentPos.x - parentParentPos.x, parentPos.y - parentParentPos.y)
+    const dir = gourceVec2Hash(abspath)
+    const combined = normalise(parentNormal.x * 2.0 + dir.x, parentNormal.y * 2.0 + dir.y)
+    pos.x += combined.x
+    pos.y += combined.y
+  } else {
+    const dir = gourceVec2Hash(abspath)
+    pos.x += dir.x
+    pos.y += dir.y
+  }
+  return pos
+}
+
+/** `RFile::logic`: files have no momentum and ease to dest*distance at speed 5/s. */
+export function gourceStepFile(local: Vec2, dest: Vec2, dt: number): Vec2 {
+  const accelX = dest.x - local.x
+  const accelY = dest.y - local.y
+  let stepX = accelX * GOURCE.fileSpeed * dt
+  let stepY = accelY * GOURCE.fileSpeed * dt
+  if (stepX * stepX + stepY * stepY > accelX * accelX + accelY * accelY) {
+    stepX = accelX
+    stepY = accelY
+  }
+  return { x: local.x + stepX, y: local.y + stepY }
+}
+
+/**
+ * `RDirNode::updateSplinePoint` — the moving control point for the curved
+ * branch spline. Exposed for completeness of the Gource node step.
+ */
+export function gourceUpdateSplinePoint(
+  pos: Vec2,
+  parentPos: Vec2,
+  spos: Vec2,
+  dt: number,
+): Vec2 {
+  const tdx = (parentPos.x - pos.x) * 0.5
+  const tdy = (parentPos.y - pos.y) * 0.5
+  const midX = pos.x + tdx
+  const midY = pos.y + tdy
+  const deltaX = midX - spos.x
+  const deltaY = midY - spos.y
+  const deltaLen2 = deltaX * deltaX + deltaY * deltaY
+  const tdLen2 = tdx * tdx + tdy * tdy
+  let sx = spos.x
+  let sy = spos.y
+  if (deltaLen2 > tdLen2) {
+    const deltaLen = Math.sqrt(deltaLen2)
+    const tdLen = Math.sqrt(tdLen2)
+    const n = normalise(deltaX, deltaY)
+    sx += n.x * (deltaLen - tdLen)
+    sy += n.y * (deltaLen - tdLen)
+  }
+  const t = Math.min(1, dt * 2)
+  // delta is re-read after the correction, as in the C++ code.
+  const fx = midX - sx
+  const fy = midY - sy
+  sx += fx * t
+  sy += fy * t
+  return { x: sx, y: sy }
 }
 
 export function splitPath(path: string): { parent: string; name: string } {

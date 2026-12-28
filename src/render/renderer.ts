@@ -167,6 +167,7 @@ export class SceneRenderer {
   private disposed = false
   private size = { width: 1, height: 1, pixelRatio: 1 }
   private fullSyncPending = true
+  private transparentBackground = false
   private fileCapacity: number
   private dirCapacity: number
   /** Scratch camera for the headset pose, expressed in tabletop coordinates. */
@@ -180,7 +181,10 @@ export class SceneRenderer {
       new THREE.WebGLRenderer({
         canvas,
         antialias: true,
-        alpha: false,
+        // Alpha is needed for AR passthrough (page and WebXR): the gradient
+        // backdrop stays opaque in normal mode, while AR hides it and clears
+        // to transparent so the camera feed shows through.
+        alpha: true,
         powerPreference: 'high-performance',
         stencil: false,
       })
@@ -230,6 +234,28 @@ export class SceneRenderer {
   /** three's renderer: the frame loop and the WebXR manager live here. */
   get webgl(): THREE.WebGLRenderer {
     return this.gl
+  }
+
+  /** True while the gradient backdrop is hidden for camera/XR passthrough. */
+  get passthrough(): boolean {
+    return this.transparentBackground
+  }
+
+  /**
+   * Make the scene transparent over a camera feed (page AR or WebXR AR).
+   *
+   * Normal mode keeps the opaque full-screen gradient. Turning passthrough on
+   * hides it and clears the colour buffer to alpha 0, so the video element or
+   * XR compositor behind the canvas is visible around the scene geometry.
+   * Exports and live recordings temporarily turn this back off so their files
+   * always have the normal opaque backdrop.
+   */
+  setTransparentBackground(enabled: boolean): void {
+    const next = Boolean(enabled)
+    if (next === this.transparentBackground) return
+    this.transparentBackground = next
+    this.background.visible = !next
+    this.gl.setClearColor(backgroundColor(), next ? 0 : 1)
   }
 
   /**

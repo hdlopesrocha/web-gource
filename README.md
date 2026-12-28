@@ -47,6 +47,9 @@ npm run cert:dev     # regenerate the self-signed development certificate
 npm test             # unit + component tests (mocked APIs, no network)
 npm run test:api     # opt-in integration tests against the real GitHub API
 npm run typecheck    # vue-tsc only
+npm run android:apk  # build web + Android unit tests + debug & signed release APKs
+npm run android:build  # build web + debug APK
+npm run android:test   # Android JVM unit tests
 ```
 
 `npm run test:api` spends API quota; set `GITHUB_TOKEN` to use an authenticated quota and
@@ -68,6 +71,122 @@ relative `base`, so the same build works both from a domain root and from a proj
 
 On GitHub, Pages must point at the branch once: **Settings → Pages → Source: Deploy from a branch
 → `gh-pages` / `(root)`**. The build then appears at `https://<user>.github.io/<repo>/`.
+
+## Android app
+
+Web Gource ships as a native Android app (`android/`) that bundles this exact web build offline at a secure
+`https://appassets.androidplatform.net` origin. There is no separate Android product UI: the web app in `src/`
+is the single source of truth, and the Kotlin/Java shell supplies the platform capabilities Android WebView
+cannot expose to a normal page.
+
+- **Signed release APK:** <https://github.com/hdlopesrocha/web-gource/releases/latest/download/WebGource-latest.apk>
+- **Releases:** <https://github.com/hdlopesrocha/web-gource/releases>
+- **Package:** `com.hdlopesrocha.webgource` · **label:** Web Gource · **minSdk 26** (Android 8.0) · **compile/target SDK 35**
+  · Gradle 8.10.2 / AGP 8.8.1 · Java 17+ · no AndroidX runtime dependencies.
+- **Local prebuilt artifacts:** `WebGource-release.apk` (signed) and `WebGource-debug.apk` (debug) at the repository
+  root are refreshed by `npm run android:apk` / `make android-release`. Public downloads always use the latest
+  GitHub Release alias `WebGource-latest.apk` (byte-identical to `WebGource-vX.Y.Z.apk`, with
+  `WebGource-vX.Y.Z.apk.sha256` checksums).
+
+### What the Android shell adds
+
+The Android app is a WebView shell (same architecture as Open Sky VR / Nostr Pub) with native bridges:
+
+* **Offline-first secure asset hosting** — the built `dist/` is copied into APK assets (`assets/www`) during
+  Gradle `preBuild`; `WebAssets.java` serves it at `https://appassets.androidplatform.net` with correct MIME types,
+  SPA extensionless fallback, no-cache/nosniff headers, and rejects `..`/APK paths. IndexedDB/localStorage,
+  WebGL, Canvas, Web Audio and fetch therefore run on a secure HTTPS origin without any web server on the phone.
+  GitHub/GitLab API requests go directly from the WebView with the normal `INTERNET` permission and CORS rules.
+* **Native gyroscope head tracking** — `SensorManager` rotation vector (or game rotation vector fallback) is
+  converted with `SensorManager.getQuaternionFromVector` and streamed to
+  `window.__webGourceNativeOrientation(x, y, z, w, screenAngleDegrees)` at game rate. The web app's existing
+  `DeviceOrientationController` consumes it through `pushNativeQuaternion` when **Settings → Camera → Head
+  tracking** is enabled (including screen-rotation roll), and the sensor stream is switched on/off from the web
+  toggle via `WebGourceAndroid.setOrientationEnabled` so it is not left running when unused. This uses the same
+  orientation/calibration math as the browser gyroscope path.
+* **Camera and microphone runtime permissions** — `WebGourceChromeClient.onPermissionRequest` only trusts the
+  bundled HTTPS app host and grants `RESOURCE_VIDEO_CAPTURE` / `RESOURCE_AUDIO_CAPTURE` after requesting Android
+  `CAMERA` / `RECORD_AUDIO` permissions. This powers the web app's **AR** page camera overlay and the **Music →
+  Microphone** audio-reactive source; denied/partial grants are handled cleanly without leaving pending requests.
+* **MP3 picker** — `onShowFileChooser` opens Android's document picker (`audio/*` for the MP3 accept list;
+  generic file chooser for other inputs) and forwards content URIs to the web file input, so **Settings → Music**
+  upload works identically to the browser.
+* **Video/export downloads** — Android WebView cannot save `blob:` links directly. The web
+  `src/platform/downloads.ts` detects `window.WebGourceAndroid` and streams the Blob to
+  `beginDownload(filename, mime)` / `appendDownloadChunk(base64)` / `finishDownload()` / `abortDownload()` in 48 KiB
+  chunks; the native side saves to the public **Downloads** collection through `MediaStore` on Android 10+ (API 29+)
+  and app-specific external Downloads on API 26–28, with a toast and JSON result. HTTP(S) links still fall back to
+  `DownloadManager`; normal browsers keep the regular `<a download>` path.
+* **Clipboard, immersive fullscreen, haptic and Back** — `readClipboard()` provides a reliable fallback for the token
+  field's Paste button; `setFullscreen` / `isFullscreen` drive edge-to-edge immersive mode and the toolbar
+  fullscreen control; `haptic()` is available for native feedback; hardware **Back** calls the web
+  `window.__webGourceHandleBack()` to close Help/Settings/Authors/Activity panels, leave the stage or stop page AR
+  before finishing the activity. External links open in the system browser. The app keeps the screen on, supports
+  display cutouts and dispatches window resize on orientation/config changes. A branded adaptive launcher icon,
+  loading screen and dark edge-to-edge Material theme are included.
+* **Lifecycle** — `onResume`/`onPause` pause/resume WebView timers and unregister sensors; `onDestroy` denies pending
+  permissions/file callbacks, aborts any download, unregisters sensors, removes the JS interface and destroys the
+  WebView. `onConfigurationChanged` avoids activity recreation and updates layout.
+
+### Android limitations and compatibility
+
+* **WebXR requires a WebXR-capable browser.** Android WebView does not expose `navigator.xr` immersive sessions, so
+  the bundled Android app shows the same honest **WebXR unavailable** status in Settings and keeps the non-XR
+  experience: touch orbit/pan/zoom, desktop-style panels, rotation-vector **gyroscope head tracking**, **AR** page
+  camera passthrough, music/microphone, MP3 upload, video export (where the WebView Chromium version supports
+  WebCodecs/MediaRecorder), and all timeline/filter features. For **WebXR immersive AR/VR** on Android use a
+  WebXR-capable browser such as Chrome on an ARCore/WebXR device at <https://hdlopesrocha.github.io/web-gource/>.
+* Android WebView version and device GPU/encoder determine WebGL 2 performance and whether WebCodecs deterministic
+  export or live `MediaRecorder` capture is offered; the UI probes capabilities at runtime and reports unsupported
+  encoders exactly as in the browser rather than faking a file. MP4 availability depends on the device AVC/AAC
+  encoders; WebM is preferred when available.
+* The Android app is not a native Vulkan/Kotlin engine port: rendering, simulation, timeline and UI intentionally
+  remain the shared Vue/TypeScript/Three.js code so Web and Android stay feature-identical. No companion device,
+  backend or external tracking service is added.
+* Automated validation covers the web suite, Android JVM unit tests (`PlatformUtilsTest`), Android lint, debug and
+  signed release APK builds, APK signature verification and asset inspection. Physical-device behaviour (WebView
+  WebGL/WebCodecs, ARCore camera, rotation-vector sensors, file picker/downloads and permissions) requires manual
+  testing on target Android hardware; no physical Android device or emulator was available in the build environment.
+
+### Build and install the Android app
+
+Prerequisites: Node 20+ (Node 22 recommended), **JDK 17 or newer** (`JAVA_HOME` containing `javac`), Android SDK
+**platform 35 + Build-Tools 35.0.0** (`ANDROID_HOME` or `android/local.properties` with `sdk.dir=...`).
+
+```bash
+# From the repository root — web build + Android JVM tests + debug + signed release APK:
+npm run android:apk
+# or Make targets:
+make android-debug      # web build + debug APK -> ./WebGource-debug.apk
+make android-release    # web build + signed release APK -> ./WebGource-release.apk
+make android-test       # Android JVM unit tests
+make android-lint       # Android lintDebug
+# Install + launch on a connected device/emulator:
+make android-install
+# or directly:
+cd android && ./gradlew :app:assembleDebug -PskipWebBuild
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+adb shell am start -n com.hdlopesrocha.webgource/com.hdlopesrocha.webgource.MainActivity
+```
+
+The Gradle `preBuild` step runs `npm run build` and syncs `dist/` into generated `assets/www`; use
+`-PskipWebBuild` to reuse an existing `dist/`. Release signing is configured locally with a git-ignored
+`android/keystore.properties` and a keystore under `android/keystore/`:
+
+```properties
+storeFile=keystore/webgource-release.jks
+storePassword=…
+keyAlias=webgource
+keyPassword=…
+```
+
+Without it Gradle still produces `app-release-unsigned.apk` (never publish unsigned builds). The GitHub Actions
+workflow `.github/workflows/release.yml` publishes signed releases using the `ANDROID_KEYSTORE_BASE64`,
+`ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASSWORD` secrets (or the committed signed
+`WebGource-release.apk` fallback at the tagged release) as `WebGource-vX.Y.Z.apk`, `WebGource-latest.apk` and
+`WebGource-vX.Y.Z.apk.sha256`. Implementation details, parity matrix and change details are in
+[docs/ANDROID_MIGRATION.md](docs/ANDROID_MIGRATION.md). Versioning helpers:
+`node scripts/bump-version.mjs X.Y.Z`, `bash scripts/check-version.sh vX.Y.Z`, `bash scripts/release-notes.sh vX.Y.Z`.
 
 ## Using it
 
@@ -155,9 +274,10 @@ fast the machine is:
   (`src/engine/export/webm.ts`, `mp4.ts`) — no muxer dependency, and the track
   declares the export's frame duration so players report the real frame rate;
 * **background music is mixed into the file** when a track is loaded: the MP3 is
-  decoded once, looped and resampled to the video's exact length, faded in and
-  out on the animation clock, and encoded as **Opus** for WebM or **AAC** for
-  MP4. Audio and video end on the same frame;
+  decoded once and resampled to the video's exact length — one pass across the
+  matched animation at 1×, looping only if faster playback shortens the video —
+  faded in and out on the animation clock, and encoded as **Opus** for WebM or
+  **AAC** for MP4. Audio and video end on the same frame;
 * progress reports frames rendered, the total frame count, and the simulated
   time reached; cancelling stops cleanly and leaves the session where it was;
 * at the end the encoder is flushed and the container is finalised (cluster
@@ -180,19 +300,26 @@ recording speed setting, because the video should look like what you are watchin
 
 ### Background music
 
-**Settings → Music** accepts an MP3. The track loops for the whole animation,
-with a volume control and independent fade-in/fade-out lengths (0–10 s each):
+**Settings → Music** accepts an MP3. Uploading a track sets the animation length to the
+track's exact duration: the schedule is stretched or compressed so the timeline ends when
+the song ends (`animation duration === MP3 duration`), and every later timeline rebuild
+(filters, pacing changes, reloads) keeps that length while the track stays loaded. Removing
+the track (or failing to decode a replacement) restores the pacing-derived duration. At 1×
+the song plays once from the first frame to the last; playback speed still scales the
+wall-clock and exported video time, with the track looping in the container when faster
+playback shortens the video. The tab also has a volume control and independent
+fade-in/fade-out lengths (0–10 s each):
 
 * the fade-out always finishes with the final animation frame, so the last
   frame is silent; fade lengths are measured in video seconds, so they behave
   the same at any playback speed in the app and in the exported file;
 * live playback follows the animation clock: pausing keeps the track position,
-  and seeking, restarting or reaching the end re-seeks the loop to the matching
-  point (accounting for playback speed); a browser that blocks autoplay retries
+  and seeking, restarting or reaching the end re-seeks to the matching point
+  (accounting for playback speed); a browser that blocks autoplay retries
   when you press Play;
-* deterministic exports decode the MP3 once and render the looped, faded audio
-  into the container, so the audio track matches the video length exactly
-  instead of depending on how many times the track happened to loop;
+* deterministic exports decode the MP3 once and render the faded audio into the
+  container to the video's exact length, so the audio track cannot drift from
+  the picture and at 1× spans exactly one pass of the track;
 * live capture mixes the same envelope through Web Audio into `MediaRecorder`
   when the selected format can carry audio; if it cannot, the recording is
   video-only rather than failing;
@@ -227,7 +354,7 @@ envelopes sampled every ~21 ms:
 * the **vocal range** (300–3400 Hz) makes the author avatars and their halos
   pulse.
 
-Live playback samples the position of the looping audio element, so the
+Live playback samples the position of the audio element, so the
 reaction matches what is actually heard. Deterministic exports sample the same
 envelopes at the video timestamp (and apply the same fade envelope), so exported
 frames are reproducible. Switching the toggle off only stops the reaction; the
@@ -353,50 +480,172 @@ back, and one click re-aims it without a jump. iOS asks for motion-sensor
 permission the first time the toggle is switched on; a refusal is reported in the
 panel instead of failing silently.
 
-### VR and 3D spheres
+### WebXR 6DoF tracking, physical locomotion and AR
 
-The stage toolbar has a **VR** button that opens the same scene in an immersive WebXR session:
+Technical report: [docs/webxr_6dof_locomotion.pdf](docs/webxr_6dof_locomotion.pdf) (LaTeX source: [docs/webxr_6dof_locomotion.tex](docs/webxr_6dof_locomotion.tex)).
 
-* support is probed once with `navigator.xr.isSessionSupported('immersive-vr')`. When the browser
-  has no XR device (or no `navigator.xr` at all) the button is disabled and says so, instead of
-  failing when it is pressed;
-* entering a session enables `renderer.xr`, requests the `local-floor` reference space and stands you
-  at the **scene origin** over the centred tree (the tree keeps its tabletop scale). Leaving the
-  session (or the headset ending it) restores the exact previous camera and scene transform;
-* while a session is running the frames come from the XR animation loop;
-* **files and folders are always real spheres** — instanced `SphereGeometry` with a light,
-  world-scaled and depth-tested. The same representation is used on screen and in VR, where
-  camera-facing billboards would read as discs;
-* **the whole interface comes with you**: one WebGL-rendered plane is placed centred in front of the
-  headset and takes the headset's own orientation, so it is square to you when it appears. It carries
-  the header (repository summary and page buttons), the stage cards (commit details, stats, overview
-  minimap, load notices), the footer timeline with the commit histogram, playhead, date and progress,
-  and dedicated **Activity**, **Authors**, **Settings**, **Help** and **Warnings** pages. Its centre
-  is left transparent, so the tree stays visible through the middle of the screen. It is fixed once
-  placed, so gaze can sweep across it;
-* **the screen is driven by gaze**: a circular crosshair sits at the centre of your view and an
-  element activates once it rests on it for **2 seconds**, the ring filling over that time and the
-  hovered control highlighted. Looking away or moving to another control resets the dwell, so
-  nothing fires by accident. Repeatable controls (stepping, seeking, page turns, volume, view
-  height) re-arm after they fire, while toggles wait for you to look away. The gaze ray is cast from
-  between the eyes through the plane;
-* three camera views are available from the in-scene menu and the desktop toolbar: **Origin** (close to
-  the scene origin, looking at the scene), **Top** (straight down over the whole scene) and
-  **Gource** (the Gource view raised, watching the damped focus of recent activity). The headset adds
-  look-around in all three. **Settings → Camera → View height** (default 4 m) sets how high Top and
-  Gource sit. **Zoom + / −** (next to the view buttons in both the menu and the desktop toolbar)
-  dollies the camera along its own view direction. The scene keeps the up it was calibrated with, so
-  rolling your head no longer tilts it;
-* the menu translates with the camera whenever it moves, but its orientation is never changed;
-* **recenter** only moves the menu: it is re-placed centred in front of you and the camera is left
-  untouched, so it keeps watching the action. Pulling the XR trigger, a tap on the mirrored desktop
-  canvas, and the in-screen **Recenter** button all do the same thing;
-* the transport controls cover restart, previous commit, play/pause, next commit, speed and the three
-  camera-view buttons.
-  The speed button cycles the same 0.25×–32× presets as the on-screen selector. **Exit VR** leaves the
-  session from inside the headset;
-* nothing here is required for the normal view: without a headset the app behaves exactly as before,
-  and the deterministic export ignores the XR state.
+Native WebXR is integrated into the existing Three.js scene. The headset or smartphone browser supplies the
+tracked viewer pose each frame; Gource consumes that pose, converts it from WebXR's Y-up tracking space into
+the Gource Z-up tabletop, and translates it into physical exploration of the repository. No companion app,
+WebSocket/WebRTC link, external tracker, server or accelerometer integration is involved.
+
+#### Requirements and browser/device compatibility
+
+* WebXR requires a **secure context** — HTTPS or `localhost` — and a browser exposing `navigator.xr`.
+  `npm run dev` already serves HTTPS with a self-signed certificate (accept it on the device), or use the deployed
+  HTTPS site / `npm run preview`.
+* Capability detection is runtime-based, not assumed: `navigator.xr.isSessionSupported('immersive-vr')` gates
+  VR, `navigator.xr.isSessionSupported('immersive-ar')` gates WebXR AR, and each session probes its reference
+  spaces and optional features. Unsupported modes show clear disabled-state explanations.
+* **VR (`immersive-vr`)**: desktop PC VR headsets via a WebXR-capable browser (Chrome/Edge) and standalone
+  headset browsers that support WebXR. Six degrees of freedom (position + orientation) depend on the headset's
+  runtime; 3DoF/emulated-position devices are allowed but labelled **Tracking limited**.
+* **AR (`immersive-ar`)**: AR-capable phones/headsets with a WebXR AR runtime (for example Chrome on ARCore
+  devices) and immersive-AR support. Not all smartphones support immersive AR; unsupported devices keep the
+  non-XR experience and can still use page AR where `getUserMedia` is available.
+* **Page AR** (separate from WebXR) needs `navigator.mediaDevices.getUserMedia` and a secure context.
+* Browser/mobile support changes frequently and cannot be guaranteed without testing on the target device; see
+  the manual test procedure below. The UI never assumes a capability exists merely because `navigator.xr` does.
+
+#### Entering VR / XR AR and the XR interface
+
+The stage toolbar has:
+
+* **VR** — enters/leaves `immersive-vr` when supported (otherwise disabled with the reason in its title).
+* **XR AR** — enters/leaves `immersive-ar` passthrough when supported. Inside either session the in-scene header
+  has an **AR / VR** switch (when the other mode is supported) and an **Exit VR / Exit AR** button.
+* **AR** — the non-WebXR page camera overlay described below. Entering a WebXR session releases the page camera.
+
+Settings → Camera → **WebXR 6DoF tracking & locomotion** mirrors the session controls on desktop/mobile:
+**Enter VR**, **Enter XR AR**, **Exit XR**, **Recalibrate position**, **Reset / recenter view**, tracking status and
+reference space, movement sensitivity/scale sliders and play-area boundary options. When no WebXR capability is
+present it shows an unavailable message instead of controls. Inside a headset the same controls live in the
+in-scene **Settings → XR** tab, and the header shows the live tracking state (Ready, Session starting, Tracking,
+Tracking limited, Tracking lost, Recovering, Session ended). The floating dashboard, gaze+dwell interaction,
+commit cards, activity charts, authors, minimap, timeline/transport and warnings are the same in VR and WebXR AR.
+
+#### Reference spaces and 6DoF tracking
+
+For every active XR animation frame the session reads the actual `XRViewerPose` from the current `XRFrame`
+with the active reference space (one pose sample is reused for locomotion and boundary checks), then lets the
+existing Three.js WebXR pipeline pose the stereo/AR camera:
+
+* **VR** preference order: `local-floor` (preferred room-scale floor reference) → `bounded-floor` → `local` →
+  `unbounded`. If `local-floor` is selected, `bounded-floor` is also queried for play-area bounds when available.
+* **AR** preference order: `local` (viewer-relative, widely supported by AR runtimes) → `local-floor` →
+  `bounded-floor` → `unbounded`.
+* If no reference space can be requested, session startup fails cleanly with an error and no partial XR state.
+* Optional session features are requested as optional (`local-floor`, `bounded-floor`, `unbounded`); required
+  features are empty so optional capability refusals do not block session entry.
+* `reset` events on the active/bounded reference spaces, `visibilitychange` suspension/resume, tracking loss
+  (`null` pose or runtime exception), `emulatedPosition` orientation-only poses, session end and device-driven
+  termination are handled. On a reset or recovery the player is re-anchored to the new tracking coordinates
+  while keeping the current virtual camera position/heading continuous.
+* While a WebXR session is presenting, the desktop gyroscope and gamepad camera controllers are suspended so
+  they cannot compete with WebXR. The camera's local transform is never overwritten by Gource's orientation
+  controller; Three.js receives the platform's pose for each eye. On exit/session end every scene transform,
+  camera projection/up/near/far/fov/aspect, renderer flag, listener and store flag is restored, so normal mouse,
+  keyboard, gamepad and gyroscope behaviour resumes; re-entering starts from a fresh calibration/state.
+
+#### Coordinate conversion
+
+Gource's tabletop is **Z-up** (XY repository plane, +Z vertical, +Y forward towards the tabletop); WebXR is
+**Y-up** (viewer initially looks along −Z, +X right, +Y up/floor normal). Both are right-handed, so conversion is
+a proper quaternion rotation — no reflection or Euler-angle conversion:
+
+```
+R = Rx(+90°)
+(x, y, z)_XR -> (x, -z, y)_Gource
+forward (-Z) -> +Y,  right (+X) -> +X,  up (+Y) -> +Z
+rigQuaternion = yawAboutGourceZ · R
+cameraWorld   = rigPosition + rigQuaternion · viewerPositionXR
+cameraWorldQ  = rigQuaternion · viewerQuaternionXR
+```
+
+All conversion lives in `src/render/xr-coordinates.ts` with unit tests covering axes, handedness, positions,
+full quaternions (look left/right, up/down, roll) and scaled/yawed displacements. The player rig is a parent
+group; the headset camera remains a child with its tracked local pose untouched, and the tabletop root is scaled
+to fit a 1.5 m-wide table raised to 0.75 m above the virtual floor, centred in front of the initial player.
+
+#### Physical locomotion, calibration and movement scale
+
+* On the first valid pose the locomotion system stores the **calibration origin** (position + orientation) and
+  places the player in front of the table facing the Origin/Gource/Top preset target. The headset camera keeps
+  the platform's real local pose; Gource moves/rotates only the separate **player rig**.
+* At the default **1:1** scale (sensitivity 1×, scale 1×), physically walking forward/back, sideways or
+  vertically moves the camera through the Gource world 1:1 with real metres, and head yaw/pitch/roll maps
+  through the quaternion conversion without horizon locking. For virtual-scale exploration, the tracked
+  displacement relative to the calibration origin is multiplied by the effective factor
+  (`movement sensitivity × virtual movement scale`) and the extra displacement is carried by the player rig.
+  The local headset pose is never edited.
+* **Physical movement sensitivity** (0.25×–3×) and **virtual movement scale** (0.25×–8×) are exposed in
+  Settings → Camera and the XR Settings tab (cycling presets there). They default to 1×/1×. Changing them during
+  an active session rebases the origin at the current pose and rig position first, so the view never jumps;
+  subsequent movement uses the new factor.
+* **Recalibrate position** re-anchors the tracking origin at the current headset pose without moving the virtual
+  view (available in the top bar during XR, Settings and the XR tab). **Reset / recenter view** repositions the
+  player anchor to the selected view preset and yaw-faces the table/activity target while preserving head pitch
+  and roll. The **Origin**, **Gource** and **Top** buttons are player-anchor presets; **Top** uses the `Top preset
+  height` setting, and **Zoom + / −** dollies the player anchor along the current view direction. **Recenter**
+  (trigger / click / button) only moves the floating menu.
+* `local-floor` preserves floor-relative eye height; viewer-relative spaces without a floor (`local`) apply a
+  documented 1.6 m virtual floor offset to the rig base while keeping vertical tracking deltas 1:1. No
+  accelerometer integration is performed; only WebXR poses are consumed.
+
+#### Play-area boundaries
+
+* If the runtime exposes **`bounded-floor`**, its `boundsGeometry` polygon is read and drawn on the virtual floor
+  around the player. The warning distance is configurable (0–2 m): the line turns amber when approaching and red
+  when outside, and the status banners report the warning and distance. This is the platform-exposed boundary,
+  not a claim of an OS guardian API beyond what WebXR provides.
+* If bounded bounds are unavailable, the optional boundary is a **user-defined virtual circle** around the
+  calibration origin whose radius is configurable (0.5–10 m), clearly labelled in the UI as not an operating-system
+  guardian. The visualisation can be switched off. Locomotion is physical (no artificial joystick walking), and
+  the warning helps avoid encouraging movement beyond the safe area.
+
+#### Page AR (camera overlay)
+
+The **AR** toolbar button asks for the device camera (`facingMode: environment`, video only, local to the
+browser) and shows it in a full-viewport `<video>` behind the transparent WebGL canvas. In AR the gradient
+backdrop is hidden and the canvas clears transparent, so the lit spheres and beams float over the live camera
+feed with the normal DOM panels on top. The camera is released when AR is turned off, the stage is left, or an
+immersive XR session starts; errors are shown in a dismissible banner. Page AR needs a secure context and
+`getUserMedia`. Exports and live recordings temporarily force the normal opaque backdrop so files never contain
+transparent passthrough pixels; page AR resumes afterwards. WebXR AR uses the platform's own passthrough and
+native viewer tracking as described above.
+
+#### Manual WebXR testing procedure
+
+Automated tests use mocked WebXR APIs; no physical XR hardware was available in the development environment, so
+hardware behaviour below is a verification checklist rather than a claim of tested compatibility.
+
+1. **Desktop browser without WebXR** — open the HTTPS site in a desktop browser without a headset. The `VR` /
+   `XR AR` buttons are disabled with explanatory titles, Settings → Camera shows the WebXR unavailable message,
+   and mouse/keyboard/gamepad/gyroscope controls behave exactly as before.
+2. **Compatible VR headset** — open the HTTPS page in the headset browser, load a repository, press **VR**,
+   allow session entry, confirm stereo rendering, current-date/commit UI and that tracking status reads
+   `Tracking` and reference space `local-floor` (or a documented fallback). Walk physically in all directions,
+   turn/tilt your head, and verify the scene moves 1:1 and the headset's local pose is never fought by gyro.
+3. **Smartphone with immersive AR** — open over HTTPS on an ARCore/WebXR-capable phone, load a repository, press
+   **XR AR**, verify camera passthrough, native viewer tracking and the same dashboard; confirm unsupported
+   phones disable the mode with a clear reason. Also check **AR** page mode separately for camera overlay.
+4. **Orientation-only device** — use a 3DoF/emulated-position WebXR device if available; confirm status shows
+   **Tracking limited** and the message says orientation-only, while orientation still controls the view and no
+   accelerometer integration occurs.
+5. **Session exit and re-entry** — exit via toolbar, in-scene button and headset OS action; verify the desktop
+   camera, clipping planes, FOV and controls return exactly, listeners stop, status shows `Session ended`, and
+   entering again recalibrates from a fresh origin.
+6. **Tracking interruption and recovery** — occlude the headset/phone sensors or move outside tracking; status
+   must show **Tracking lost**; on recovery it passes through **Recovering** and returns to **Tracking** without
+   a camera jump (re-anchored).
+7. **Physical movement in all directions** — walk forward/back, sideways, vertically, turn left/right, look
+   up/down and roll/tilt; verify coordinate mapping (forward = table/activity direction, up = Gource +Z), then
+   test movement sensitivity/scale changes mid-session (no jump) and **Recalibrate position** / **Reset view**.
+8. **Play-area boundaries** — on a device exposing `bounded-floor`, approach the edge and confirm amber/red
+   warning; on a device without bounds confirm the user-defined virtual radius setting and disclaimer, and that
+   turning the visualisation off hides the ring.
+9. **Coordinate-system correctness** — cross-check movement in step 7 against the desktop view: left/right, up/down,
+   forward/back must match the Gource axes and head roll must be preserved (not locked to the horizon).
 
 ## How it works
 
@@ -434,12 +683,21 @@ src/
     minimap.ts              2D overview of the tree, authors and camera position
     palette.ts              extension/author/change colours
     textures.ts             canvas texture caches (labels, avatars, ball sprites)
+    ar.ts                   page AR camera capture and video binding
+    xr.ts                   WebXR VR/AR session, reference spaces, tracking and boundaries
+    xr-coordinates.ts       WebXR Y-up <-> Gource Z-up vector/quaternion conversion layer
+    xr-locomotion.ts        physical locomotion, calibration, movement scale and boundary maths
+    xr-screen.ts            complete in-scene VR/AR dashboard (canvas UI plane)
+    xr-ui.ts                gaze reticle and dwell accumulator
+  platform/
+    android.ts              Web-app ↔ Android WebView bridge (orientation, clipboard, fullscreen)
+    downloads.ts            Blob download bridge: Android chunked Downloads vs browser anchor
   engine/
     engine.ts               playback clock, simulation driving, camera, HUD, recording hooks
     controller.ts           app orchestration: load, filters, seek, settings, recording
     recorder.ts             MediaRecorder + canvas.captureStream export (live capture)
     audio/
-      music.ts              MP3 decode, looping playback, fade and loop helpers
+      music.ts              MP3 decode, duration-matched playback, fade helpers
       analysis.ts           FFT band envelopes, vocal presence and clap detection
     export/                 deterministic frame-by-frame export
       audio.ts              Opus/AAC encode of the looped, faded soundtrack
@@ -564,57 +822,58 @@ Given the same history and settings, the same sequence of events is produced:
 * Resizing, device pixel ratio and full disposal (geometries, materials, textures, renderer) are
   handled in one place (`SceneRenderer`).
 
-### Dynamic layout — Gource's model
+### Dynamic layout — Gource's physics
 
 ![Files grouped on rings around their directories](docs/screenshot-rings.png)
 
-Folder and file placement follows the algorithm in Gource's own source
-(`src/dirnode.cpp`), adapted for files that have a size:
+Folder and file placement is a faithful port of Gource's own source
+(`src/dirnode.cpp`, `src/file.cpp` and `Core/stringhash.cpp`), using Gource's
+world units and constants:
 
-* **A directory's radius is the square root of the area it needs**
-  (`RDirNode::calcRadius`): `radius = sqrt(area) * 1.5`, where the area is the
-  sum of the file areas in its whole subtree. A folder's *own* files get their
-  own radius (`parent_radius` in Gource), and that is the radius its children are
-  placed against. Because everything scales with the square root of the content,
-  the extent of the tree grows with `sqrt(files)` rather than with nesting depth.
-* **Files are grouped on concentric rings around their folder**
-  (`RDirNode::updateFilePositions`, `calcFileDest`). Ring radii step outwards by
-  one "file diameter", each ring holds as many files as fit around its
-  circumference, and slots are spread with a half-slot offset. Gource spaces its
-  rings by the fixed 8-unit file diameter; here the spacing follows the widest
-  circle in the folder and each slot's angle comes from the chord that circle
-  actually needs, so a folder full of large files still packs tightly without
-  overlapping.
-* **Directories are placed by a force relaxation** (`RDirNode::applyForces`):
-  gravity towards the ideal clearance from the parent
-  (`|Δpos| − (dirRadius + parentOwnRadius)`), a push along the parent's own
-  direction so children fan outwards, repulsion from siblings scaled by the
-  parent's radius over its child count, and overlap resolution against every
-  nearby directory.
-* Gource resolves overlaps with a spring far weaker than its gravity, so crowded
-  parents end up with overlapping clusters. Here each relaxation ends with a
-  **projection sweep** instead: overlapping bodies are pushed apart by the
-  smallest distance that clears them, and a folder may sit inside its ancestors'
-  clusters (it only has to clear their own files). The result keeps Gource's look
-  — folders fan out and settle at their ideal distance — while nothing overlaps:
-  no two file circles, no two folder rings, and no file crossing a folder that is
-  not its parent.
-* A new folder starts next to its parent with a hashed offset
-  (`RDirNode::setInitialPosition`), and a folder that moves carries its own files
-  with it (and, while it is first taking its place, its whole subtree).
-* The expensive part (the forces) runs every fourth commit; the projection runs
-  after every commit, so a growing circle is separated immediately while folders
-  drift into place over a few commits. A full reflow (seek, size change, filter)
-  relaxes much longer and projects until clean.
+* **Directory area and radii** (`RDirNode::calcRadius`): every file reserves a
+  fixed cell of `π * (8 / 2)² = 16π` (Gource's 8-unit file diameter), regardless
+  of its visual sphere size. A directory's `dir_radius` is
+  `max(1, √dir_area) * 1.5`, where `dir_area` sums its visible own files plus
+  every visible child directory's area. Its own files separately give
+  `parent_radius = max(1, √own_file_area * 1.5)` — that is the radius its child
+  folders are placed against (Gource's `parent_radius`).
+* **File rings** (`RDirNode::updateFilePositions`, `calcFileDest`): a folder's
+  visible files are assigned slots in file-list order. The first file sits at
+  the directory centre (distance 0), then rings step outwards by one file
+  diameter (8 units). Ring capacity is `floor(diameter * π)` — 1, 6, 9, 12, 15
+  … — capped by the remaining files, with slots spread evenly using Gource's
+  half-slot angle `(sin(2π f), cos(2π f))`. Each file eases its local position
+  towards `dest * distance` at speed 5/s without momentum (`RFile::logic`).
+* **Starting positions** (`RDirNode::setInitialPosition`): a new directory
+  starts at its parent's position plus a hashed unit offset (`vec2Hash` with
+  Gource's default seed 31): for a grandchild the parent's direction from the
+  grandparent is doubled, added to the hash and normalised, matching Gource's
+  `normalise(normalise(parent - grandparent) * 2 + vec2Hash(path))`.
+* **Directory forces** (`RDirNode::applyForces`, `applyForceDir`): gravity 10
+  pulls each folder to its ideal clearance
+  `|parent - pos| - (dir_radius + parent.parent_radius)`; a parent-edge push
+  moves it towards `parent.pos + (parent.radius + radius) * normal(parent -
+  grandparent)`; siblings repel along the summed unit directions scaled by
+  `parent.dir_radius * π / (visible children + 1)`; and every unrelated
+  overlapping directory is pushed apart by `distance * normal` against its
+  full `dir_radius` circle. The parent is always included in the overlap check.
+  The broadphase is an AABB sweep equivalent to Gource's QuadTree.
+* **Integration** (`RDirNode::move`): each frame runs forces from the current
+  positions and then `pos += accel * dt` (no inertia, acceleration cleared;
+  Gource's optional elasticity blend is implemented too, default 0), with
+  `dt` capped at 1/60 s. Gource's coincident-node `rand()` branch is replaced by
+  a deterministic pair hash so replay stays deterministic.
+* **Multi-project volumes** are the one web-gource extension: each project root
+  is anchored on a stable ring slot, while everything inside it is positioned
+  by the same Gource forces. Turning **Dynamic layout** off still pins every
+  node back to its path-hashed static position.
 
-Replaying 5,000 commits over 3,600 files costs a few seconds of layout work, and
-the tests assert the no-overlap contract while playing, after host sizes arrive
-and after a seek.
-
-* Settings → Visual can switch the dynamic layout off, which eases every file
-  back to its path-derived position for a static map.
-* Positions remain a pure function of the applied commits, so seeking forward to
-  a point in history produces exactly the layout that playing to it would.
+The simulation runs one Gource physics step per frame; commits update radii and
+ring destinations immediately, and files ease into their new slots. A seek or
+filter recomputes radii/rings and settles the same fixed 180-frame steps, so
+the settled layout is identical to playing forward. Visual sphere sizes (the
+logarithmic file-size mapping and sphere scale) remain a rendering feature and
+do not alter Gource's fixed-diameter physics.
 
 ### Activity heatmaps
 
@@ -701,7 +960,7 @@ Export uses `MediaRecorder` with `HTMLCanvasElement.captureStream()` — everyth
 
 ## Testing
 
-`npm test` runs 500 tests with mocked provider payloads — no network access:
+`npm test` runs 560 tests with mocked provider payloads — no network access:
 
 * URL parsing (bare input, SCP syntax, `.git`, UI routes, nested GitLab groups, Enterprise hosts);
 * GitHub provider: pagination, cache reuse, rename/delete/copy mapping, 300-file truncation,
@@ -724,21 +983,21 @@ Export uses `MediaRecorder` with `HTMLCanvasElement.captureStream()` — everyth
   colours;
 * activity beams: brightness and width scale with the size of the change, endpoints follow both
   the avatar and the node, and the author layer renders above the rays;
-* dynamic layout: Gource's radius model (square root of the area), file grouping on rings (no
-  overlaps, grows with count and size, deterministic), the force relaxation (ideal clearance,
-  siblings spread, overlaps projected apart), and the no-overlap contract (clusters, file
-  circles, file vs. folder rings) while playing, after sizes arrive and after a seek;
-  in the simulation, adding, deleting or growing a file moves its siblings smoothly, folder
-  clusters (including nested ones) never overlap and stay inside their parent's cluster, growing a
-  folder pushes its siblings outwards, seek and playback produce identical layouts, and the static
-  mode pins nodes to their path-derived positions;
+* dynamic layout: the faithful Gource port — constants, `vec2Hash`, radius formulas (`dir_radius`
+  and `parent_radius`), fixed-diameter file rings (`calcFileDest` / `updateFilePositions`,
+  capacity `floor(diameter * π)`, centre-first file, 8-unit spacing), all four directory force
+  terms (gravity, parent edge, sibling repulsion, overlap), `move` integration with elasticity,
+  file easing at speed 5/s, hashed initial positions, radius/ring invariants while playing and
+  after sizes arrive or a seek, smooth ring reflows, deterministic seek ≡ settle, and the static
+  path-derived fallback;
 * export containers: EBML/box structure written back and parsed (clusters per keyframe, simple
   block payloads, patched durations, `avcC`, Opus headers, AAC `esds`, audio tracks and fragments,
   fragment data offsets, byte-exact sample payloads), and the export loop (60 fps frame plan,
   keyframe cadence, frame release, queue bounds, progress, cancellation, encoder errors, MP4
   initialisation from the encoder metadata);
 * background music: fade-in/fade-out envelope, seamless looping, resampling, live clock mapping,
-  and the deterministic audio encode/mux path for both WebM (Opus) and MP4 (AAC);
+  duration-matched schedules (uploading an MP3 sets/restores the exact animation length), and the
+  deterministic audio encode/mux path for both WebM (Opus) and MP4 (AAC);
 * music analysis: band isolation for bass, folders, lines and the vocal range, sparse-transient
   clap detection with onset counting, silence, low sample rates, and sampling outside the track;
 * audio-reactive layers: claps cycling file colours and restoring the palette when the track
@@ -753,9 +1012,15 @@ Export uses `MediaRecorder` with `HTMLCanvasElement.captureStream()` — everyth
 * the exported overlay: the panel layout at 720p, 1080p and portrait (no overlaps), the overview
   heading, legend and map drawing inside the panel, the hour/day density and size heatmap, and
   `overview: false` / `density: false` skipping those panels;
-* VR and spheres: WebXR support detection and error paths, session enter/exit and the end-event
-  restore (against fakes, since there is no headset in CI), and the sphere-only node field (lit
-  sphere geometry for files and folders, world-scaled transforms, colours, hidden nodes, capacity);
+* WebXR, AR and spheres: capability detection for VR/AR, reference-space selection/fallback
+  (`local-floor` → `bounded-floor` → `local` → `unbounded`, AR `local` first), permission/startup
+  error paths, session lifecycle and complete camera/transform/listener restoration, XRFrame
+  viewer-pose sampling, coordinate conversion (axes, handedness, quaternions, head left/right,
+  up/down, roll, displacement), physical 1:1 and scaled locomotion, calibration/recalibration,
+  recentering, scale-change continuity, reference-space resets, tracking loss/limited/recovery,
+  visibility suspension/resume, bounded-floor and user-defined virtual boundaries with warnings,
+  in-scene XR settings/tracking UI, page AR camera capture/release, sphere-only nodes and the
+  non-XR desktop settings/controls;
 * rendering bookkeeping: instance allocation, capacity growth, hidden nodes collapsing on both dirty
   *and* full syncs (a seek or restart must not leave the previous frame on screen), every layer
   dropping its instances when the history is rebuilt (node ids are per simulation, so a filter change
@@ -764,6 +1029,10 @@ Export uses `MediaRecorder` with `HTMLCanvasElement.captureStream()` — everyth
 * controller end-to-end flows with a mocked API: loading, filters, SHA/date jumps, cancellation,
   WebGL-unavailable degradation;
 * component smoke tests (jsdom) for the landing view, playback bar, stage, panels and help overlay;
+* Android integration: native bridge detection/device info, orientation subscription and quaternion-to-camera
+  conversion (including screen roll), clipboard/fullscreen forwarding, chunked blob download streaming/abort/fallback,
+  plus Android JVM tests for trusted-origin, filename/MIME sanitisation, rotation mapping and file-chooser MIME
+  policies; Android debug/release APK builds, lint and signature verification;
 * file sizing: logarithmic mapping monotonicity and bounds, 95th-percentile reference, fallbacks
   for unknown sizes, size-mode switching, sizes arriving after nodes exist, host tree parsing;
 * scale checks: 5,000 commits and ~3,600 files build in ~0.1 s and seek in well under a frame.
@@ -785,6 +1054,16 @@ headers, file change shapes) and skips gracefully when the quota is exhausted.
   current size; tracking size over time would need one tree request per commit.
 * **Synthetic avatars.** Profile pictures from the host are not fetched: generated initials keep the
   scene deterministic and avoid third-party requests.
+* **Android app uses a WebView shell.** Android WebView does not implement WebXR immersive sessions; the bundled
+  APK keeps page AR, native rotation-vector head tracking, touch controls, music, uploads and downloads, and directs
+  WebXR users to a WebXR-capable browser. Android WebView WebGL/WebCodecs/encoder capability varies by device and
+  WebView version; hardware validation requires testing on the target Android device.
+* **WebXR hardware is device/browser dependent.** Native WebXR requires a secure context and a runtime that
+  supports the requested session mode and reference spaces. Real 6DoF, floor alignment and `bounded-floor`
+  bounds depend on the platform's tracking implementation; orientation-only or emulated poses are shown as
+  **Tracking limited**, and a missing bounded floor is replaced by an explicitly user-defined virtual boundary.
+  No companion device communication, external tracker or accelerometer integration is used. Automated tests use
+  mocked WebXR APIs; hardware validation requires the manual checklist above on the target headset/phone.
 
 ## Legal
 

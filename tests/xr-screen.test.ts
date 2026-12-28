@@ -102,6 +102,7 @@ function screenState(overrides: Partial<XrScreenState> = {}): XrScreenState {
     view: 'stage',
     settingsTab: 'visual',
     cameraView: 'gource',
+    xrMode: 'vr',
     hovered: null,
     repoLabel: 'acme/web-gource',
     repoTitle: 'acme/web-gource',
@@ -183,10 +184,25 @@ function screenState(overrides: Partial<XrScreenState> = {}): XrScreenState {
       fileColorMode: 'extension',
       xrViewHeight: 1.8,
       xrViewZoom: 0,
+      xrMovementScale: 1,
+      xrMovementSensitivity: 1,
+      xrShowBoundary: true,
+      xrBoundaryRadius: 2,
+      xrBoundaryMargin: 0.3,
+    },
+    tracking: {
+      state: 'tracking',
+      message: 'local-floor · 6DoF position and orientation',
+      referenceSpace: 'local-floor',
+      calibrated: true,
+      boundedFloor: false,
+      boundarySource: 'virtual',
+      boundaryWarning: 'none',
+      boundaryDistance: 1.5,
     },
     projects: [{ name: 'acme/web-gource', commits: 120, authors: 3 }],
     minimapVisible: true,
-    music: { fileName: 'loop.mp3', source: 'file', volume: 0.7, reactive: true },
+    music: { fileName: 'loop.mp3', source: 'file', volume: 0.7, reactive: true, duration: 83 },
     drawMinimap: vi.fn(),
     ...overrides,
   }
@@ -247,6 +263,42 @@ describe('screenLayout', () => {
     expect(layout.timeline.y + layout.timeline.height).toBeLessThan(layout.footer.y + layout.footer.height)
   })
 
+  it('offers an AR/VR mode switch and labels exit for the active mode', () => {
+    const vr = screenLayout(screenState({ xrMode: 'vr' }))
+    expect(control(vr, 'xr-mode-toggle').action).toEqual({ kind: 'switchXrMode', mode: 'ar' })
+    expect(control(vr, 'exit-vr').label).toBe('Exit VR')
+
+    const ar = screenLayout(screenState({ xrMode: 'ar' }))
+    expect(control(ar, 'xr-mode-toggle').action).toEqual({ kind: 'switchXrMode', mode: 'vr' })
+    expect(control(ar, 'exit-vr').label).toBe('Exit AR')
+  })
+
+  it('hides unsupported mode switching and virtual-radius controls for bounded-floor devices', () => {
+    const vrOnly = screenLayout(screenState({ xrMode: 'vr', capabilities: { vr: true, ar: false } }))
+    expect(vrOnly.controls.map((entry) => entry.id)).not.toContain('xr-mode-toggle')
+    const both = screenLayout(screenState({ xrMode: 'vr', capabilities: { vr: true, ar: true } }))
+    expect(both.controls.map((entry) => entry.id)).toContain('xr-mode-toggle')
+
+    const bounded = screenLayout(
+      screenState({
+        view: 'settings',
+        settingsTab: 'xr',
+        tracking: {
+          state: 'tracking',
+          message: 'local-floor · 6DoF position and orientation',
+          referenceSpace: 'local-floor',
+          calibrated: true,
+          boundedFloor: true,
+          boundarySource: 'bounded-floor',
+          boundaryWarning: 'none',
+          boundaryDistance: 1.5,
+        },
+      }),
+    )
+    expect(bounded.controls.map((entry) => entry.id)).not.toContain('cycle:xrBoundaryRadius')
+    expect(bounded.controls.map((entry) => entry.id)).toContain('cycle:xrBoundaryMargin')
+  })
+
   it('moves to a larger content card for each panel and hides the stage cards', () => {
     for (const view of ['activity', 'authors', 'settings', 'help', 'warnings'] as const) {
       const layout = screenLayout(screenState({ view }))
@@ -286,7 +338,7 @@ describe('screenLayout', () => {
 
   it('gives settings one tab per category and the right rows for each', () => {
     const visual = screenLayout(screenState({ view: 'settings', settingsTab: 'visual' }))
-    expect(visual.controls.filter((entry) => entry.role === 'tab')).toHaveLength(5)
+    expect(visual.controls.filter((entry) => entry.role === 'tab')).toHaveLength(6)
     expect(control(visual, 'setting:showLabels').value).toBe('On')
     expect(control(visual, 'setting:showPlasma').value).toBe('On')
 
@@ -304,6 +356,45 @@ describe('screenLayout', () => {
 
     const data = screenLayout(screenState({ view: 'settings', settingsTab: 'data' }))
     expect(data.controls.filter((entry) => entry.role === 'row')).toHaveLength(0)
+
+    const xr = screenLayout(
+      screenState({
+        view: 'settings',
+        settingsTab: 'xr',
+        tracking: {
+          state: 'tracking',
+          message: 'local-floor · 6DoF position and orientation',
+          referenceSpace: 'local-floor',
+          calibrated: true,
+          boundedFloor: false,
+          boundarySource: 'virtual',
+          boundaryWarning: 'none',
+          boundaryDistance: 1.5,
+        },
+      }),
+    )
+    expect(control(xr, 'xr-recalibrate').action).toEqual({ kind: 'recalibrateXr' })
+    expect(control(xr, 'xr-recenter').action).toEqual({ kind: 'recenterXrView' })
+    expect(control(xr, 'cycle:xrMovementSensitivity').action).toEqual({
+      kind: 'cycleSetting',
+      key: 'xrMovementSensitivity',
+    })
+    expect(control(xr, 'cycle:xrMovementScale').action).toEqual({
+      kind: 'cycleSetting',
+      key: 'xrMovementScale',
+    })
+    expect(control(xr, 'setting:xrShowBoundary').action).toEqual({
+      kind: 'toggleSetting',
+      key: 'xrShowBoundary',
+    })
+    expect(control(xr, 'cycle:xrBoundaryRadius').action).toEqual({
+      kind: 'cycleSetting',
+      key: 'xrBoundaryRadius',
+    })
+    expect(control(xr, 'cycle:xrBoundaryMargin').action).toEqual({
+      kind: 'cycleSetting',
+      key: 'xrBoundaryMargin',
+    })
   })
 
   it('shows load and warning notices only on the stage', () => {
@@ -358,6 +449,10 @@ describe('xrScreenKey', () => {
     expect(xrScreenKey({ ...base, hovered: 'play' })).not.toBe(key)
     expect(xrScreenKey({ ...base, view: 'help' })).not.toBe(key)
     expect(xrScreenKey({ ...base, cameraView: 'top' })).not.toBe(key)
+    expect(xrScreenKey({ ...base, xrMode: 'ar' })).not.toBe(key)
+    expect(
+      xrScreenKey({ ...base, tracking: base.tracking ? { ...base.tracking, state: 'lost' } : base.tracking }),
+    ).not.toBe(key)
     expect(xrScreenKey({ ...base, playback: { ...base.playback, speed: 4 } })).not.toBe(key)
     expect(xrScreenKey({ ...base, minimapVisible: false })).not.toBe(key)
     expect(xrScreenKey({ ...base, settings: { ...base.settings, showLabels: false } })).not.toBe(key)
@@ -465,6 +560,16 @@ describe('drawXrScreen', () => {
     expect(painted).toContain('Zoom −')
     expect(painted).toContain('Zoom +')
     expect(painted).toContain('0.0 m')
+
+    const xr = recordingContext()
+    drawXrScreen(xr.ctx, screenState({ view: 'settings', settingsTab: 'xr' }))
+    painted = texts(xr.calls)
+    expect(painted.some((text) => text.includes('Tracking: Tracking'))).toBe(true)
+    expect(painted).toContain('Recalibrate position')
+    expect(painted).toContain('Reset / recenter view')
+    expect(painted).toContain('Movement sensitivity')
+    expect(painted).toContain('Movement scale')
+    expect(painted.some((text) => text.includes('user-defined virtual boundary'))).toBe(true)
   })
 
   it('paints the help and warnings pages', () => {

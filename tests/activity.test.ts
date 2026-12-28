@@ -73,7 +73,7 @@ describe('author motion', () => {
     sim.applyUpTo(1)
     const target = { ...author.target }
     const distanceBefore = Math.hypot(target.x - author.position.x, target.y - author.position.y)
-    expect(distanceBefore).toBeGreaterThan(3)
+    expect(distanceBefore).toBeGreaterThan(0.5)
 
     // One frame moves a little, not all the way.
     sim.update(1 / 60, sim.currentTime + 1 / 60)

@@ -1,18 +1,19 @@
 import { describe, expect, it } from 'vitest'
-import { Simulation } from '../src/sim/simulation'
+import { Simulation, type SimNode } from '../src/sim/simulation'
+import { GOURCE, gourceDirRadius, gourceParentRadius, gourceUpdateFilePositions } from '../src/sim/layout'
 import { buildTimeline } from '../src/timeline/builder'
 import { buildSchedule } from '../src/timeline/schedule'
 import type { RawCommit, RepoInfo } from '../src/git/types'
 
 /**
- * The layout contract: whatever the history does, the *targets* it settles on
- * must never put two circles on top of each other.
+ * The layout contract for the faithful Gource model:
  *
- *  - a folder's cluster (the room it reserves for its whole subtree) never
- *    overlaps another folder's cluster, except for its own ancestors,
- *  - a file circle never overlaps another file circle,
- *  - a file never crosses a folder ring that is not its own parent,
- *  - every file stays inside the ring extent of its own folder.
+ *  - every directory's subtree area, dir_radius and parent_radius match
+ *    RDirNode::calcRadius exactly for the currently visible tree,
+ *  - every directory's visible files occupy the exact Gource ring destinations
+ *    (fixed 8-unit file cell, half-slot offset, rings floor(diameter * π)),
+ *  - file circle centres on a ring never sit closer than one file diameter,
+ *  - the physics never produces non-finite positions while playing.
  */
 
 const repo: RepoInfo = {
@@ -66,87 +67,108 @@ function makeSimulation(commits: RawCommit[], sizes?: Map<string, number>) {
 }
 
 interface Violations {
-  clusterOverlaps: { pair: [string, string]; gap: number }[]
-  fileOverlaps: { pair: [string, string]; gap: number }[]
-  fileFolderOverlaps: { pair: [string, string]; gap: number }[]
-  outsideOwnFolder: { path: string; folder: string; overhang: number }[]
+  radiusErrors: { path: string; field: string; actual: number; expected: number }[]
+  ringErrors: { path: string; expected: string; actual: string }[]
+  ringCollisions: { pair: [string, string]; distance: number }[]
+  nonFinite: string[]
 }
 
 function inspect(sim: Simulation): Violations {
   const nodes = sim.nodes
-  const visible = nodes.filter((node) => node.visible && node.kind !== 'root')
-  const dirs = visible.filter((node) => node.kind === 'dir')
-  const files = visible.filter((node) => node.kind === 'file')
-  const isAncestor = (a: (typeof dirs)[number], b: (typeof dirs)[number]): boolean => {
-    let current = a.parent
-    let guard = 0
-    while (current >= 0 && guard < 512) {
-      if (current === b.id) return true
-      const parent = nodes[current]
-      if (!parent) return false
-      current = parent.parent
-      guard += 1
+  const visible = nodes.filter((node) => node.visible)
+  const dirs = visible.filter((node) => node.kind !== 'file')
+  const result: Violations = { radiusErrors: [], ringErrors: [], ringCollisions: [], nonFinite: [] }
+
+  // Bottom-up expected area/radii (children created after parents in this sim).
+  const area = new Map<number, number>()
+  const active = new Map<number, boolean>()
+  for (const node of nodes) if (node.kind === 'file') active.set(node.id, node.visible)
+
+  for (let index = nodes.length - 1; index >= 0; index -= 1) {
+    const node = nodes[index]
+    if (node.kind === 'file') continue
+    let ownArea = 0
+    let childArea = 0
+    let isActive = false
+    for (const childId of node.children) {
+      const child = nodes[childId]
+      if (!child || !child.visible) continue
+      if (child.kind === 'file') {
+        ownArea += GOURCE.fileArea
+        isActive = true
+      } else if (child.kind === 'dir') {
+        childArea += area.get(child.id) ?? 0
+        if (active.get(child.id)) isActive = true
+      }
     }
-    return false
+    area.set(node.id, ownArea + childArea)
+    active.set(node.id, isActive)
+
+    const expectedOwn = gourceParentRadius(ownArea)
+    const expectedCluster = gourceDirRadius(ownArea + childArea)
+    if (Math.abs(node.ownDiscRadius - expectedOwn) > 1e-4) {
+      result.radiusErrors.push({ path: node.path || '/', field: 'own', actual: node.ownDiscRadius, expected: expectedOwn })
+    }
+    if (Math.abs(node.clusterRadius - expectedCluster) > 1e-4) {
+      result.radiusErrors.push({
+        path: node.path || '/',
+        field: 'cluster',
+        actual: node.clusterRadius,
+        expected: expectedCluster,
+      })
+    }
   }
 
-  const result: Violations = { clusterOverlaps: [], fileOverlaps: [], fileFolderOverlaps: [], outsideOwnFolder: [] }
-  for (let a = 0; a < dirs.length; a += 1) {
-    for (let b = a + 1; b < dirs.length; b += 1) {
-      if (isAncestor(dirs[a], dirs[b]) || isAncestor(dirs[b], dirs[a])) continue
-      const gap =
-        Math.hypot(dirs[a].targetPosition.x - dirs[b].targetPosition.x, dirs[a].targetPosition.y - dirs[b].targetPosition.y) -
-        Math.max(dirs[a].radius, dirs[a].clusterRadius) -
-        Math.max(dirs[b].radius, dirs[b].clusterRadius)
-      if (gap < -0.02) result.clusterOverlaps.push({ pair: [dirs[a].path, dirs[b].path], gap })
+  for (const dir of dirs) {
+    if (dir.kind === 'file') continue
+    const files: SimNode[] = []
+    for (const childId of dir.children) {
+      const child = nodes[childId]
+      if (child && child.visible && child.kind === 'file') files.push(child)
+    }
+    const placements = gourceUpdateFilePositions(files.length)
+    for (let index = 0; index < files.length; index += 1) {
+      const file = files[index]
+      const placement = placements[index]
+      const tx = file.targetPosition.x - dir.position.x
+      const ty = file.targetPosition.y - dir.position.y
+      if (Math.abs(tx - placement.x) > 1e-3 || Math.abs(ty - placement.y) > 1e-3) {
+        result.ringErrors.push({
+          path: file.path,
+          expected: `${placement.x.toFixed(3)},${placement.y.toFixed(3)}`,
+          actual: `${tx.toFixed(3)},${ty.toFixed(3)}`,
+        })
+      }
+      for (let other = index + 1; other < files.length; other += 1) {
+        const otherPlacement = placements[other]
+        const distance = Math.hypot(placement.x - otherPlacement.x, placement.y - otherPlacement.y)
+        if (distance < GOURCE.fileDiameter - 1e-4) {
+          result.ringCollisions.push({ pair: [file.path, files[other].path], distance })
+        }
+      }
     }
   }
-  for (let a = 0; a < files.length; a += 1) {
-    for (let b = a + 1; b < files.length; b += 1) {
-      const gap =
-        Math.hypot(
-          files[a].targetPosition.x - files[b].targetPosition.x,
-          files[a].targetPosition.y - files[b].targetPosition.y,
-        ) -
-        files[a].radius -
-        files[b].radius
-      if (gap < -0.02) result.fileOverlaps.push({ pair: [files[a].path, files[b].path], gap })
-    }
-    for (const dir of dirs) {
-      if (dir.id === files[a].parent) continue
-      const gap =
-        Math.hypot(files[a].targetPosition.x - dir.targetPosition.x, files[a].targetPosition.y - dir.targetPosition.y) -
-        files[a].radius -
-        dir.radius
-      if (gap < -0.02) result.fileFolderOverlaps.push({ pair: [files[a].path, dir.path], gap })
-    }
-    const folder = nodes[files[a].parent]
-    if (folder && folder.kind === 'dir') {
-      const distance = Math.hypot(
-        files[a].targetPosition.x - folder.targetPosition.x,
-        files[a].targetPosition.y - folder.targetPosition.y,
-      )
-      const overhang = distance + files[a].radius - folder.contentRadius
-      if (overhang > 0.02) result.outsideOwnFolder.push({ path: files[a].path, folder: folder.path, overhang })
-    }
+
+  for (const node of nodes) {
+    if (!Number.isFinite(node.position.x) || !Number.isFinite(node.position.y)) result.nonFinite.push(node.path)
+    if (!Number.isFinite(node.targetPosition.x) || !Number.isFinite(node.targetPosition.y)) result.nonFinite.push(node.path)
   }
+
   return result
 }
 
-describe('layout invariants', () => {
-  it('keeps every circle clear of every other while the history plays', () => {
+describe('Gource layout invariants', () => {
+  it('keeps exact Gource radii and ring destinations while the history plays', () => {
     const sim = makeSimulation(syntheticHistory(300))
     sim.applyUpTo(299)
     const violations = inspect(sim)
-    expect(violations.clusterOverlaps.slice(0, 5)).toEqual([])
-    expect(violations.fileOverlaps.slice(0, 5)).toEqual([])
-    expect(violations.fileFolderOverlaps.slice(0, 5)).toEqual([])
-    expect(violations.outsideOwnFolder.slice(0, 5)).toEqual([])
+    expect(violations.radiusErrors.slice(0, 5)).toEqual([])
+    expect(violations.ringErrors.slice(0, 5)).toEqual([])
+    expect(violations.ringCollisions.slice(0, 5)).toEqual([])
+    expect(violations.nonFinite.slice(0, 5)).toEqual([])
   })
 
   it('keeps a freshly created deep folder and its file together', () => {
-    // One commit creates a whole chain of folders; each level is positioned
-    // after its children were already laid out, and they must travel with it.
     const commits: RawCommit[] = [
       {
         sha: 'deep',
@@ -159,27 +181,24 @@ describe('layout invariants', () => {
     ]
     const sim = makeSimulation(commits)
     sim.applyUpTo(0)
-    const file = sim.find('a/b/c/d/e/deep.ts')
-    const folder = sim.find('a/b/c/d/e')
-    expect(file).toBeDefined()
-    expect(folder).toBeDefined()
-    const distance = Math.hypot(
-      file!.targetPosition.x - folder!.targetPosition.x,
-      file!.targetPosition.y - folder!.targetPosition.y,
-    )
-    expect(distance + file!.radius).toBeLessThanOrEqual(folder!.contentRadius + 0.05)
-    // And every folder in the chain holds its own files.
-    for (const path of ['a', 'a/b', 'a/b/c', 'a/b/c/d']) {
+    const file = sim.find('a/b/c/d/e/deep.ts')!
+    const folder = sim.find('a/b/c/d/e')!
+    // A new file starts at its directory (local position 0) and eases to its
+    // Gource ring slot; the only files get ring distance 0.
+    expect(file.targetPosition.x).toBeCloseTo(folder.position.x, 6)
+    expect(file.targetPosition.y).toBeCloseTo(folder.position.y, 6)
+    for (let step = 0; step < 120; step += 1) sim.update(1 / 60, sim.currentTime + step / 60)
+    expect(folder.positionInitialized).toBe(true)
+    expect(Math.hypot(file.position.x - folder.position.x, file.position.y - folder.position.y)).toBeLessThan(0.05)
+    // Every folder in the chain has a valid Gource radius.
+    for (const path of ['a', 'a/b', 'a/b/c', 'a/b/c/d', 'a/b/c/d/e']) {
       const dir = sim.find(path)!
-      for (const node of sim.nodes) {
-        if (node.kind !== 'file' || node.parent !== dir.id) continue
-        const own = Math.hypot(node.targetPosition.x - dir.targetPosition.x, node.targetPosition.y - dir.targetPosition.y)
-        expect(own + node.radius).toBeLessThanOrEqual(dir.contentRadius + 0.05)
-      }
+      expect(dir.clusterRadius).toBeCloseTo(gourceDirRadius(GOURCE.fileArea), 6)
+      expect(dir.ownDiscRadius).toBeCloseTo(gourceParentRadius(path === 'a/b/c/d/e' ? GOURCE.fileArea : 0), 6)
     }
   })
 
-  it('holds after host sizes arrive and after a seek', () => {
+  it('holds after host sizes arrive, after frames and after a seek', () => {
     const commits = syntheticHistory(200)
     const sim = makeSimulation(commits)
     sim.applyUpTo(199)
@@ -187,12 +206,17 @@ describe('layout invariants', () => {
     for (const node of sim.nodes) {
       if (node.kind === 'file') sizes.set(node.path, 500 + (node.id % 97) * 40_000)
     }
+    const before = sim.nodes.filter((node) => node.kind === 'file').map((node) => node.targetPosition.x)
     sim.setFileSizes(sizes)
+    // Visual sphere sizes do not alter Gource's fixed-diameter ring slots.
+    const after = sim.nodes.filter((node) => node.kind === 'file').map((node) => node.targetPosition.x)
+    expect(after).toEqual(before)
+    for (let step = 0; step < 30; step += 1) sim.update(1 / 60, sim.currentTime + step / 60)
     sim.seek(199)
     const violations = inspect(sim)
-    expect(violations.clusterOverlaps.slice(0, 5)).toEqual([])
-    expect(violations.fileOverlaps.slice(0, 5)).toEqual([])
-    expect(violations.fileFolderOverlaps.slice(0, 5)).toEqual([])
-    expect(violations.outsideOwnFolder.slice(0, 5)).toEqual([])
+    expect(violations.radiusErrors.slice(0, 5)).toEqual([])
+    expect(violations.ringErrors.slice(0, 5)).toEqual([])
+    expect(violations.ringCollisions.slice(0, 5)).toEqual([])
+    expect(violations.nonFinite.slice(0, 5)).toEqual([])
   })
 })
