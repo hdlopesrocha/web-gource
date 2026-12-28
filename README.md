@@ -537,8 +537,8 @@ existing Three.js WebXR pipeline pose the stereo/AR camera:
 
 * **VR** preference order: `local-floor` (preferred room-scale floor reference) → `bounded-floor` → `local` →
   `unbounded`. If `local-floor` is selected, `bounded-floor` is also queried for play-area bounds when available.
-* **AR** preference order: `local` (viewer-relative, widely supported by AR runtimes) → `local-floor` →
-  `bounded-floor` → `unbounded`.
+* **AR** preference order: `local-floor` (floor-aligned walking plane where available) → `bounded-floor` →
+  `local` (viewer-relative fallback) → `unbounded`.
 * If no reference space can be requested, session startup fails cleanly with an error and no partial XR state.
 * Optional session features are requested as optional (`local-floor`, `bounded-floor`, `unbounded`); required
   features are empty so optional capability refusals do not block session entry.
@@ -569,14 +569,20 @@ cameraWorldQ  = rigQuaternion · viewerQuaternionXR
 
 All conversion lives in `src/render/xr-coordinates.ts` with unit tests covering axes, handedness, positions,
 full quaternions (look left/right, up/down, roll) and scaled/yawed displacements. The player rig is a parent
-group; the headset camera remains a child with its tracked local pose untouched, and the tabletop root is scaled
-to fit a 1.5 m-wide table raised to 0.75 m above the virtual floor, centred in front of the initial player.
+group; the headset camera remains a child with its tracked local pose untouched. The repository root is scaled
+to fit a 1.5 m-wide layout whose XY plane is centred at the **walking-plane origin (z = 0 = floor)**, with no
+table-height or forward offset. The initial calibration maps the WebXR reference origin and axes directly onto
+that plane (`X → X`, `-Z → +Y`, `Y → +Z`), so object positions remain fixed in the real floor plane at their 3D
+coordinates while the user walks around them. The **Origin** preset stands at this walking-plane origin;
+**Gource** and **Top** presets reposition the player anchor only when explicitly selected.
 
 #### Physical locomotion, calibration and movement scale
 
 * On the first valid pose the locomotion system stores the **calibration origin** (position + orientation) and
-  places the player in front of the table facing the Origin/Gource/Top preset target. The headset camera keeps
-  the platform's real local pose; Gource moves/rotates only the separate **player rig**.
+  anchors the reference-space floor origin directly at the Gource walking-plane origin (default **Origin** view),
+  so the 3D layout's positions coincide with the plane the user walks on. The headset camera keeps the
+  platform's real local pose; Gource moves/rotates only the separate **player rig**. Re-entering a session
+  invalidates the cached rig transform so identical starting poses are always applied to the fresh rig.
 * At the default **1:1** scale (sensitivity 1×, scale 1×), physically walking forward/back, sideways or
   vertically moves the camera through the Gource world 1:1 with real metres, and head yaw/pitch/roll maps
   through the quaternion conversion without horizon locking. For virtual-scale exploration, the tracked
@@ -965,7 +971,7 @@ Export uses `MediaRecorder` with `HTMLCanvasElement.captureStream()` — everyth
 
 ## Testing
 
-`npm test` runs 563 tests with mocked provider payloads — no network access:
+`npm test` runs 566 tests with mocked provider payloads — no network access:
 
 * URL parsing (bare input, SCP syntax, `.git`, UI routes, nested GitLab groups, Enterprise hosts);
 * GitHub provider: pagination, cache reuse, rename/delete/copy mapping, 300-file truncation,
@@ -1018,7 +1024,7 @@ Export uses `MediaRecorder` with `HTMLCanvasElement.captureStream()` — everyth
   heading, legend and map drawing inside the panel, the hour/day density and size heatmap, and
   `overview: false` / `density: false` skipping those panels;
 * WebXR, AR and spheres: capability detection for VR/AR, reference-space selection/fallback
-  (`local-floor` → `bounded-floor` → `local` → `unbounded`, AR `local` first), permission/startup
+  (`local-floor` → `bounded-floor` → `local` → `unbounded` for both VR and AR), permission/startup
   error paths, session lifecycle and complete camera/transform/listener restoration, XRFrame
   viewer-pose sampling, coordinate conversion (axes, handedness, quaternions, head left/right,
   up/down, roll, displacement), physical 1:1 and scaled locomotion, calibration/recalibration,

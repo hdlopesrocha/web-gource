@@ -346,7 +346,7 @@ onBeforeUnmount(() => {
             class="btn ghost small"
             :class="{ active: store.ui.xrCameraView === 'origin' }"
             type="button"
-            title="VR view: close to the scene origin"
+            title="VR view: at the scene origin on the walking plane"
             @click="controller.setVrView('origin')"
           >
             Origin

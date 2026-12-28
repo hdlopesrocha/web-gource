@@ -47,6 +47,25 @@ describe('XrLocomotion', () => {
     expect(locomotion.rigPosition.distanceTo(rigStart)).toBeLessThan(1e-9)
   })
 
+  it('anchors the reference floor origin to the walking plane without an offset', () => {
+    const locomotion = new XrLocomotion()
+    const originPose = pose(0.2, 1.6, -0.1)
+    locomotion.anchor(originPose, { x: 0, y: 0, z: 0 }, 0, 1)
+    const camera = locomotion.cameraPosition(originPose.position)
+    // Reference floor origin maps to scene floor origin; initial pose maps to
+    // Gource (x, -z, y) with the eye above the walking plane.
+    expect(camera.x).toBeCloseTo(0.2, 6)
+    expect(camera.y).toBeCloseTo(0.1, 6)
+    expect(camera.z).toBeCloseTo(1.6, 6)
+    expect(locomotion.rigPosition.length()).toBeLessThan(1e-9)
+
+    const moved = pose(0.2, 1.6, -1.1)
+    locomotion.update(moved, 1)
+    const movedCamera = locomotion.cameraPosition(moved.position)
+    expect(movedCamera.y - camera.y).toBeCloseTo(1, 6)
+    expect(locomotion.rigPosition.length()).toBeLessThan(1e-9)
+  })
+
   it('applies movement scale to the rig while keeping the local head pose untouched', () => {
     const locomotion = new XrLocomotion()
     const originPose = pose()

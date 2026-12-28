@@ -164,6 +164,29 @@ export class XrLocomotion {
   }
 
   /**
+   * Anchor the tracking origin directly in the scene without a camera offset.
+   *
+   * Used for the initial session calibration: a reference-space point `p_xr`
+   * maps to `baseRigPosition + yaw · R · p_xr`, so the reference floor origin
+   * and axes coincide with the Gource walking plane. Physical walking then
+   * moves the viewer through a scene that stays fixed in that plane.
+   */
+  anchor(
+    pose: XrPose,
+    baseRigPosition: Vector3Like,
+    yawRadians = 0,
+    scale = this.movementScale,
+  ): void {
+    this.setYaw(yawRadians)
+    this.movementScale = clampXrMovementScale(scale)
+    this.originPosition.copy(pose.position)
+    this.originOrientation.copy(pose.orientation)
+    this.baseRigPosition.set(baseRigPosition.x, baseRigPosition.y, baseRigPosition.z)
+    this.calibratedValue = true
+    this.applyPose(pose)
+  }
+
+  /**
    * Recenter the player around a desired camera position and look target.
    *
    * Yaw is adjusted so the current physical forward heading points from

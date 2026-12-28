@@ -11,6 +11,19 @@ matching `## [version]` section by the GitHub Release workflow.
 Changes queued for the next release go here. Add the new version section with its
 release date when preparing a release.
 
+## [1.0.3] - 2026-12-28
+
+### Fixed
+
+- WebXR/VR/AR world anchoring: the repository plane now sits on the walking
+  floor plane (`z = 0`) centred at the scene origin, initial calibration maps
+  the reference-space origin and axes directly onto it, and the default Origin
+  view starts on that plane instead of a raised tabletop standoff. AR now
+  prefers `local-floor`/`bounded-floor` when available so its walking plane
+  matches the real floor. The rig transform cache is invalidated on session
+  entry/exit so re-entering with the same pose always applies the fresh
+  calibration.
+
 ## [1.0.2] - 2026-12-28
 
 ### Fixed

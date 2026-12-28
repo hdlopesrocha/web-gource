@@ -201,10 +201,12 @@ translated into actionable sentences, and no partially active XR state is left b
 
 \subsection{Immersive VR}
 VR sessions request real viewer position and orientation from WebXR and use Three's existing stereo XR rendering
-pipeline (one view per eye, eye-specific projection matrices and viewports). The tabletop is scaled to fit a
-1.5\,m-wide table, centred in the room and raised to 0.75\,m above the virtual floor; the player starts on the
-virtual floor at the standoff distance in front of the table. Head movement is reflected immediately because the
-headset camera keeps the platform's local pose. Physical movement is translated through the locomotion system.
+pipeline (one view per eye, eye-specific projection matrices and viewports). The repository root is scaled to fit
+a 1.5\,m-wide layout whose XY plane is centred at the walking-plane/floor origin ($z=0$), with no table-height or
+forward offset. Initial calibration maps the WebXR reference origin and axes directly onto that plane so objects
+stay fixed at their 3D positions in the plane where the user walks. Head movement is reflected immediately
+because the headset camera keeps the platform's local pose. Physical movement is translated through the
+locomotion system.
 Near/far clipping planes are set to 0.05\,m and 500\,m while presenting and restored on exit.
 
 \subsection{Immersive AR}
@@ -243,8 +245,8 @@ Reference spaces are probed immediately after session creation in preference ord
 \begin{itemize}
   \item \textbf{VR}: \texttt{local-floor} (preferred floor-relative room-scale space) $\to$ \texttt{bounded-floor}
         $\to$ \texttt{local} $\to$ \texttt{unbounded}.
-  \item \textbf{AR}: \texttt{local} (viewer-relative, widely supported by AR runtimes) $\to$ \texttt{local-floor}
-        $\to$ \texttt{bounded-floor} $\to$ \texttt{unbounded}.
+  \item \textbf{AR}: \texttt{local-floor} (preferred floor-aligned walking plane) $\to$ \texttt{bounded-floor}
+        $\to$ \texttt{local} (viewer-relative fallback) $\to$ \texttt{unbounded}.
 \end{itemize}
 
 Each candidate is requested with \texttt{session.requestReferenceSpace(type)} until one succeeds. If a usable
@@ -289,9 +291,10 @@ projection of the converted forward vector and the target direction, leaving pit
 
 \subsection{Assumptions and scope}
 The conversion reads WebXR positions as metres in the active reference space and applies the chosen movement
-multiplier in the Gource/Three scene metre scale. The tabletop root is centred/scaled into scene coordinates;
-boundary graphics are drawn at an explicit virtual floor height of 0.02\,m. All conversions are centralised in
-\texttt{xr-coordinates.ts}; no conversion logic is scattered through renderer layers or locomotion code.
+multiplier in the Gource/Three scene metre scale. The repository root is centred/scaled into scene coordinates
+with its XY plane on the walking/floor plane ($z=0$); boundary graphics are drawn at an explicit virtual floor
+height of 0.02\,m. All conversions are centralised in \texttt{xr-coordinates.ts}; no conversion logic is
+scattered through renderer layers or locomotion code.
 
 \section{Physical locomotion}
 
@@ -308,15 +311,20 @@ $(p_0, q_0)$ in WebXR tracking space. For a later tracked pose $(p, q)$ and effe
 At $M=1$ the rig base remains fixed and the camera's tracked local position moves with the user 1:1: physically
 walking forward/back, sideways or vertically moves the camera through the Gource scene in converted coordinates.
 For $M \ne 1$ the rig carries the excess displacement while the camera keeps its unmodified physical local pose,
-so the camera moves $M$ times the tracked displacement without fabricating head movement. Calibration chooses
-\texttt{baseRigPosition} so the camera lands at the preset camera placement at the first pose. Vertical floor
-support from \texttt{local-floor} preserves real eye height; viewer-relative spaces without a floor use a
-documented 1.6\,m virtual floor offset at the rig base while retaining vertical tracking deltas.
+so the camera moves $M$ times the tracked displacement without fabricating head movement. Initial calibration
+anchors the reference floor origin and axes directly onto the Gource walking-plane origin
+($\texttt{baseRigPosition}=(0,0,0)$ for \texttt{local-floor}, or a 1.6\,m virtual floor offset for the
+viewer-relative \texttt{local} fallback), so scene objects keep their 3D positions in the walking plane while
+the user physically walks around them. Explicit Origin/Gource/Top preset selection can re-anchor the player
+afterward. Vertical floor support from \texttt{local-floor} preserves real eye height; viewer-relative spaces
+without a floor use the documented 1.6\,m virtual floor offset at the rig base while retaining vertical tracking
+deltas. The rig transform cache is invalidated on every session entry so re-entering with the same pose always
+applies the fresh calibration.
 
 \subsection{Calibration, recalibration, recovery and recentering}
 \begin{itemize}
-  \item \textbf{Calibrate:} stores origin position/orientation and computes base rig position from a desired
-        camera placement and yaw facing the preset target.
+  \item \textbf{Calibrate:} stores origin position/orientation and anchors the reference floor origin and axes
+        onto the Gource walking-plane origin (default Origin view), preserving the scene's fixed 3D positions.
   \item \textbf{Recalibrate position:} resets origin position/orientation to the current pose and sets the base
         rig position to the current rig position, so the virtual camera does not jump. Subsequent movement is
         measured from the new origin.
@@ -327,7 +335,8 @@ documented 1.6\,m virtual floor offset at the rig base while retaining vertical 
         stable. The first valid pose after loss is treated as recovery: it re-anchors at the old camera
         position/heading, reports ``Recovering'', and only the next valid frame returns to normal tracking.
   \item \textbf{Reset/recenter view:} repositions the player anchor to the selected Origin/Gource/Top view
-        preset and yaw-faces the table/activity target while keeping the tracked head orientation (pitch/roll).
+        preset and yaw-faces the activity target while keeping the tracked head orientation (pitch/roll); the
+        Origin preset stands at the walking-plane origin.
   \item \textbf{Recenter menu:} the existing trigger/click/Recenter control only moves the floating dashboard
         in front of the user.
   \item \textbf{Zoom $+/-$:} dollies the player anchor along the current view direction without modifying the
@@ -439,7 +448,7 @@ writing:
 \toprule
 Command & Result \\
 \midrule
-\texttt{npm test} & 40 test files passed; \textbf{563 tests passed}. New coverage includes coordinate conversion
+\texttt{npm test} & 40 test files passed; \textbf{566 tests passed}. New coverage includes coordinate conversion
 (axes, handedness, quaternion look directions/roll, scaled/yaw displacement), locomotion (calibration origin,
 1:1/scaled displacement, local pose untouched, continuity on scale change, recalibration, recenter, boundaries),
 WebXR capability detection, VR/AR session lifecycle, reference-space preference/fallback/unavailable-space

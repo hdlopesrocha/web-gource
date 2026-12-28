@@ -167,11 +167,14 @@ export interface XrSessionOptions {
 
 /** Preferred reference space for VR when supported. */
 export const XR_REFERENCE_SPACE = 'local-floor'
-/** Preferred viewer-relative reference space for AR. */
+/** Preferred viewer-relative reference space for AR when no floor is available. */
 export const XR_AR_REFERENCE_SPACE = 'local'
 /** Reference-space fallback chains, in preference order. */
 export const XR_VR_REFERENCE_SPACE_PREFERENCE = ['local-floor', 'bounded-floor', 'local', 'unbounded'] as const
-export const XR_AR_REFERENCE_SPACE_PREFERENCE = ['local', 'local-floor', 'bounded-floor', 'unbounded'] as const
+// Prefer a real floor-relative space for AR too, so the repository walking
+// plane matches the floor the user is actually on; fall back to local when the
+// runtime cannot establish a floor.
+export const XR_AR_REFERENCE_SPACE_PREFERENCE = ['local-floor', 'bounded-floor', 'local', 'unbounded'] as const
 export type XrReferenceSpaceType = (typeof XR_VR_REFERENCE_SPACE_PREFERENCE)[number]
 
 /** Optional features we ask for; all are optional so a device may refuse any. */
@@ -186,8 +189,13 @@ export type XrMode = 'vr' | 'ar'
 
 /** The tree is scaled to fit inside this many metres. */
 export const XR_TABLE_SIZE = 1.5
-/** Tabletop plane height above the virtual player floor, in metres. */
-export const XR_TABLE_HEIGHT = 0.75
+/**
+ * Repository plane height above the virtual player floor, in metres.
+ *
+ * Kept at the floor plane so the 3D layout lies in the same walking plane as
+ * the user; physical positions map directly into the XR reference space.
+ */
+export const XR_TABLE_HEIGHT = 0
 /** Player starting floor distance in front of the tabletop centre, in metres. */
 export const XR_PLAYER_STANDOFF = XR_TABLE_SIZE * 0.8
 /** Fallback virtual eye height for viewer-relative spaces without a floor. */
@@ -430,7 +438,7 @@ export class XrSession {
   private saved: SavedState | null = null
   private disposed = false
   private entering = false
-  private cameraView: XrCameraView = 'gource'
+  private cameraView: XrCameraView = 'origin'
 
   /** Physical locomotion system; owns player rig transform and calibration. */
   readonly locomotion = new XrLocomotion()
@@ -710,8 +718,19 @@ export class XrSession {
    * Framing and session state
    * ------------------------------------------------------------------ */
 
+  private invalidateRigCache(): void {
+    this.lastRigPositionX = Number.NaN
+    this.lastRigPositionY = Number.NaN
+    this.lastRigPositionZ = Number.NaN
+    this.lastRigQuaternionX = Number.NaN
+    this.lastRigQuaternionY = Number.NaN
+    this.lastRigQuaternionZ = Number.NaN
+    this.lastRigQuaternionW = Number.NaN
+  }
+
   private resetSessionState(): void {
     this.locomotion.reset()
+    this.invalidateRigCache()
     this.hadTracking = false
     this.pendingReset = false
     this.recoveringFrames = 0
@@ -767,12 +786,12 @@ export class XrSession {
   }
 
   /**
-   * Scale and centre the repository tabletop in front of the player.
+   * Scale and centre the repository plane on the floor/walking plane.
    *
-   * The tabletop keeps its Gource Z-up axes, is centred above the virtual floor
-   * and raised to table height so a standing user can walk around it; the
-   * player rig starts on the floor at the standoff position. Actual eye height
-   * comes from the WebXR `local-floor` pose (or the viewer-relative fallback).
+   * The repository keeps its Gource Z-up axes and is centred at the scene
+   * origin with its XY plane coincident with the virtual floor (z = 0). WebXR
+   * poses are mapped directly into this frame, so objects remain fixed at
+   * their 3D scene positions relative to the user's walking plane.
    */
   private frameTabletop(): void {
     const framing = this.framing
@@ -796,6 +815,7 @@ export class XrSession {
     framing.rig.position.set(0, 0, 0)
     framing.rig.quaternion.identity()
     framing.rig.updateMatrixWorld(true)
+    this.invalidateRigCache()
     this.hasFollowTarget = false
   }
 
@@ -1004,7 +1024,9 @@ export class XrSession {
     const camera = new THREE.Vector3()
     const eyeZ = this.referenceFloorOffset() + pose.position.y
     if (view === 'origin') {
-      camera.set(0, -XR_ORIGIN_BACK, eyeZ)
+      // Stand on the walking-plane origin and look along the layout's +Y axis.
+      camera.set(0, 0, eyeZ)
+      return { camera, target: new THREE.Vector3(0, 1, eyeZ) }
     } else if (view === 'top') {
       const height = clampXrViewHeight(this.viewHeight())
       camera.set(center.x, center.y - 0.05, this.referenceFloorOffset() + pose.position.y + height)
@@ -1025,10 +1047,17 @@ export class XrSession {
     return { camera, target: center.clone() }
   }
 
-  private calibrateInitialPose(pose: XrPose, scale: number): void {
-    const placement = this.placeForView(this.cameraView, pose)
-    // Use recenter so initial yaw faces the chosen preset target.
-    this.locomotion.recenter(pose, placement.camera, placement.target, scale)
+  private calibrateInitialPose(pose: XrPose, _scale: number): void {
+    // Map the WebXR reference origin and axes directly onto the Gource walking
+    // plane: reference X -> scene X, reference Y/up -> scene Z, reference
+    // forward -Z -> scene +Y. The only vertical offset is the documented
+    // fallback floor height for viewer-relative spaces without local-floor.
+    this.locomotion.anchor(
+      pose,
+      { x: 0, y: 0, z: this.referenceFloorOffset() },
+      0,
+      _scale,
+    )
     this.applyRigTransform()
     this.resetBoundaryCache()
   }

@@ -7,9 +7,9 @@ import {
   XR_CAMERA_FAR,
   XR_CAMERA_NEAR,
   XR_OPTIONAL_FEATURES,
-  XR_ORIGIN_BACK,
   XR_REQUIRED_FEATURES,
   XR_TABLE_HEIGHT,
+  XR_TO_GOURCE_ROTATION,
   XR_VIEW_BACK,
   XR_VIEW_DEFAULT_HEIGHT,
   XrSession,
@@ -329,7 +329,7 @@ describe('XrSession lifecycle and reference spaces', () => {
     expect(store.ui.xrTracking).toBe('starting')
     expect(store.ui.xrError).toBeNull()
 
-    // Tabletop framing: Z-up root centred above the floor at table height,
+    // Repository plane framing: Z-up root centred on the walking/floor plane,
     // camera parented to a separate rig.
     const scale = 1.5 / 40
     expect(framing.camera.parent).toBe(framing.rig)
@@ -337,12 +337,13 @@ describe('XrSession lifecycle and reference spaces', () => {
     expect(framing.root.scale.x).toBeCloseTo(scale, 6)
     expect(framing.root.position.x).toBeCloseTo(-10 * scale, 6)
     expect(framing.root.position.y).toBeCloseTo(5 * scale, 6)
-    expect(framing.root.position.z).toBeCloseTo(XR_TABLE_HEIGHT, 6)
+    expect(framing.root.position.z).toBeCloseTo(0, 6)
+    expect(XR_TABLE_HEIGHT).toBe(0)
     expect(framing.camera.near).toBe(XR_CAMERA_NEAR)
     expect(framing.camera.far).toBe(XR_CAMERA_FAR)
   })
 
-  it('requests immersive-ar with AR preferences and switches mode', async () => {
+  it('requests immersive-ar with floor-preferred AR spaces and switches mode', async () => {
     const renderer = fakeRenderer()
     const fake = fakeSession({ supportedSpaces: ['local', 'local-floor'] })
     const xr = fakeXr(fake.session)
@@ -361,8 +362,9 @@ describe('XrSession lifecycle and reference spaces', () => {
       requiredFeatures: [...XR_REQUIRED_FEATURES],
       optionalFeatures: [...XR_AR_OPTIONAL_FEATURES],
     })
-    expect(fake.requests[0]).toBe('local')
-    expect(renderer.xr.setReferenceSpaceType).toHaveBeenCalledWith('local')
+    // Floor-relative spaces are preferred so the walking plane matches the floor.
+    expect(fake.requests[0]).toBe('local-floor')
+    expect(renderer.xr.setReferenceSpaceType).toHaveBeenCalledWith('local-floor')
     expect(controller.mode).toBe('ar')
     expect(store.ui.xrMode).toBe('ar')
     expect(modes).toEqual(['ar'])
@@ -373,6 +375,15 @@ describe('XrSession lifecycle and reference spaces', () => {
     expect(store.ui.xrActive).toBe(false)
     expect(store.ui.xrTracking).toBe('ended')
     expect(modes).toEqual(['ar', null])
+  })
+
+  it('falls back to local for AR when no floor-relative space is available', async () => {
+    const renderer = fakeRenderer()
+    const fake = fakeSession({ supportedSpaces: ['local'] })
+    const controller = new XrSession({ renderer, xr: fakeXr(fake.session) })
+    await controller.enter('ar')
+    expect(controller.activeReferenceSpaceType).toBe('local')
+    expect(renderer.xr.setReferenceSpaceType).toHaveBeenCalledWith('local')
   })
 
   it('falls back through reference spaces when local-floor is unavailable', async () => {
@@ -605,11 +616,14 @@ describe('native 6DoF tracking and physical locomotion', () => {
     // The headset camera's local pose is never modified by the session.
     expect(framing.camera.position.distanceTo(localBefore)).toBeLessThan(1e-9)
     expect(framing.camera.quaternion.angleTo(new THREE.Quaternion())).toBeLessThan(1e-9)
-    // Default gource preset places the eye behind the table, facing it.
+    // Initial calibration anchors the reference floor origin at the Gource
+    // walking-plane origin; the pose supplies the real eye height above it.
     const world = cameraWorld(framing.camera, framing.rig, pose)
-    expect(world.position.y).toBeCloseTo(-XR_VIEW_BACK, 5)
+    expect(world.position.x).toBeCloseTo(0, 5)
+    expect(world.position.y).toBeCloseTo(0, 5)
     expect(world.position.z).toBeCloseTo(1.6, 5)
-    expect(framing.rig.quaternion.x).toBeCloseTo(Math.SQRT1_2, 6)
+    expect(framing.rig.position.length()).toBeLessThan(1e-9)
+    expect(framing.rig.quaternion.angleTo(XR_TO_GOURCE_ROTATION)).toBeLessThan(1e-9)
   })
 
   it('maps walking forward/back, sideways, vertically and full head rotation', async () => {
@@ -648,6 +662,42 @@ describe('native 6DoF tracking and physical locomotion', () => {
     expect(end.quaternion.angleTo(start.quaternion.clone().multiply(localQ))).toBeLessThan(1e-6)
     const up = new THREE.Vector3(0, 1, 0).applyQuaternion(end.quaternion)
     expect(Math.abs(up.x) + Math.abs(up.y)).toBeGreaterThan(0.05)
+  })
+
+  it('keeps the scene fixed in the walking plane while the user walks', async () => {
+    const { controller, framing, tracker } = await activeSession({ view: () => 'origin' })
+    const start = viewerPose(0, 1.6, 0)
+    tracker.setPose(start)
+    controller.updateTracking(tracker.frame)
+    const fixedScenePoint = new THREE.Vector3(0.4, 0.3, 0)
+    const rigMatrix = new THREE.Matrix4().compose(
+      framing.rig.position,
+      framing.rig.quaternion,
+      framing.rig.scale,
+    )
+    const inverseRig = rigMatrix.clone().invert()
+    const xrBefore = fixedScenePoint.clone().applyMatrix4(inverseRig)
+
+    const walked = viewerPose(1.2, 1.6, -2.5)
+    tracker.setPose(walked)
+    controller.updateTracking(tracker.frame)
+    framing.rig.updateMatrixWorld(true)
+    const rigAfter = new THREE.Matrix4().compose(
+      framing.rig.position,
+      framing.rig.quaternion,
+      framing.rig.scale,
+    )
+    const xrAfter = fixedScenePoint.clone().applyMatrix4(rigAfter.clone().invert())
+
+    // The user's camera moved by the physical pose delta (forward -Z -> +Y),
+    // while the virtual scene point keeps the exact same XR-world coordinates.
+    expect(xrAfter.distanceTo(xrBefore)).toBeLessThan(1e-9)
+    const cameraBefore = cameraWorld(framing.camera, framing.rig, start)
+    const cameraAfter = cameraWorld(framing.camera, framing.rig, walked)
+    expect(cameraAfter.position.x - cameraBefore.position.x).toBeCloseTo(1.2, 5)
+    expect(cameraAfter.position.y - cameraBefore.position.y).toBeCloseTo(2.5, 5)
+    // The repository root stays on the floor/walking plane (z = 0).
+    expect(framing.root.position.z).toBeCloseTo(0, 6)
   })
 
   it('applies movement scale and sensitivity and rebases continuously', async () => {
@@ -708,10 +758,11 @@ describe('native 6DoF tracking and physical locomotion', () => {
     const afterWalk = cameraWorld(framing.camera, framing.rig, next)
     expect(afterWalk.position.y - afterRecalibration.position.y).toBeCloseTo(0.4, 5)
 
-    // Recenter view moves the player back to the preset placement.
+    // Recenter view moves the player to the selected Gource preset placement.
     expect(controller.recenterView()).toBe(true)
     const recentered = cameraWorld(framing.camera, framing.rig, next)
-    expect(recentered.position.y).toBeCloseTo(start.position.y, 4)
+    expect(start.position.y).toBeCloseTo(0, 4)
+    expect(recentered.position.y).toBeCloseTo(-XR_VIEW_BACK, 4)
     expect(recentered.position.x).toBeCloseTo(0, 4)
     expect(recentered.position.z).toBeCloseTo(1.5, 4)
     expect(controller.locomotion.originPosition.distanceTo(next.transform.position as unknown as THREE.Vector3)).toBeLessThan(1e-6)
@@ -741,7 +792,9 @@ describe('native 6DoF tracking and physical locomotion', () => {
 
     controller.setView('origin')
     const worldOrigin = cameraWorld(framing.camera, framing.rig, pose)
-    expect(worldOrigin.position.y).toBeCloseTo(-XR_ORIGIN_BACK, 4)
+    expect(worldOrigin.position.x).toBeCloseTo(0, 5)
+    expect(worldOrigin.position.y).toBeCloseTo(0, 5)
+    expect(worldOrigin.position.z).toBeCloseTo(1.6, 5)
     // Local headset pose is still what Three set from the XR frame.
     expect(framing.camera.position.z).toBeCloseTo(0, 9)
 
@@ -884,6 +937,10 @@ describe('native 6DoF tracking and physical locomotion', () => {
     controller.updateTracking(tracker.frame)
     expect(store.ui.xrCalibrated).toBe(true)
     expect(controller.locomotion.originPosition.x).toBeCloseTo(0.5, 6)
+    // The rig transform cache must be invalidated on re-entry: the new session
+    // uses the same calibration values as the first one, which must still be
+    // written to the rig instead of being mistaken for an unchanged frame.
+    expect(framing.rig.quaternion.angleTo(XR_TO_GOURCE_ROTATION)).toBeLessThan(1e-9)
     expect(second.listeners.get('end')?.size).toBe(1)
     expect(first.listeners.get('end')?.size ?? 0).toBe(0)
   })

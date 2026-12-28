@@ -551,7 +551,7 @@ export const store = reactive<AppState>({
     arSupported: false,
     arActive: false,
     arError: null,
-    xrCameraView: 'gource',
+    xrCameraView: 'origin',
     gamepadConnected: false,
     gyroActive: false,
     gyroError: null,
